@@ -127,7 +127,11 @@ Java_app_cash_zipline_JsEngine_initDirectChangesChannel__JLapp_cash_zipline_Dire
                        "JsEngine instance was closed");
     return;
   }
-    ctx->initDirectChangesChannel(env, directChangeSink);
+  // Surefire turns a leftover pending exception into a failure of the *next* test on this thread,
+  // and no JVM-side caller can observe it here: `initDirectChangesChannel` only registers the JSI
+  // host functions. Drop one left over by an earlier turn so it cannot surface out of place.
+  if (env->ExceptionCheck()) env->ExceptionClear();
+  ctx->initDirectChangesChannel(env, directChangeSink);
 }
 
 extern "C" JNIEXPORT jobject JNICALL
@@ -292,6 +296,11 @@ Java_app_cash_zipline_JniCallChannel_call(JNIEnv* env, jobject /*thiz*/,
                        "Invalid JavaScript object");
     return nullptr;
   }
+  // A throwable guest code swallowed inside this turn is dropped when the call returns.
+  ContextJni::ClearStashedJavaException clearStash{ctx, env};
+  // An earlier turn that failed must not leave a Java exception pending: making a JNI call on top
+  // of one is the ART abort this path exists to prevent.
+  if (env->ExceptionCheck()) return nullptr;
   // Run any pending CDP runtime tasks before calling into JavaScript. We are
   // on the JS thread here.
   zipline_cdp::drainTasks(ctx);
@@ -319,7 +328,11 @@ Java_app_cash_zipline_JniCallChannel_disconnect(JNIEnv* env, jobject /*thiz*/,
                        "Invalid JavaScript object");
     return JNI_FALSE;
   }
-  return channel->disconnect(ctx, jstringToCppString(env, instanceName)) ? JNI_TRUE : JNI_FALSE;
+  ContextJni::ClearStashedJavaException clearStash{ctx, env};
+  if (env->ExceptionCheck()) return JNI_FALSE;
+  bool result = channel->disconnect(ctx, jstringToCppString(env, instanceName));
+  if (env->ExceptionCheck()) return JNI_FALSE;
+  return result ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -337,7 +350,9 @@ Java_app_cash_zipline_JsEngine_getGlobalProperty(JNIEnv* env, jobject /*thiz*/,
   if (!HermesCore_getGlobalProperty(ctx, propName.c_str(), &value, &error)) {
     // Not present or not a string (previous behavior), or an engine error.
     if (error) {
-      throwJavaException(env, "java/lang/IllegalStateException", "%s", error);
+      if (!env->ExceptionCheck()) {
+        throwJavaException(env, "java/lang/IllegalStateException", "%s", error);
+      }
       free(error);
     }
     return nullptr;
@@ -395,13 +410,25 @@ Java_app_cash_zipline_JsEngine_callGlobalMethod(JNIEnv* env, jobject /*thiz*/,
                        "JsEngine instance was closed");
     return;
   }
+  ContextJni::ClearStashedJavaException clearStash{ctx, env};
   std::string objName = jstringToCppString(env, objectName);
   std::string mtdName = jstringToCppString(env, methodName);
   char* error = nullptr;
   if (!HermesCore_callGlobalMethod(ctx, objName.c_str(), mtdName.c_str(), &error)) {
+    if (ctx->throwPendingJavaException(env)) {
+      free(error);
+      return;
+    }
+    // A failed turn must not leave a Java exception pending: `ThrowNew` below on top of one is the
+    // ART abort this path exists to prevent.
+    if (env->ExceptionCheck()) {
+      free(error);
+      return;
+    }
     throwJavaException(env, "java/lang/IllegalStateException", "%s",
                        error ? error : "callGlobalMethod failed");
     free(error);
+    return;
   }
 }
 
@@ -415,12 +442,21 @@ Java_app_cash_zipline_JsEngine_callGlobalFunctionWithStringArg(JNIEnv* env, jobj
                        "JsEngine instance was closed");
     return nullptr;
   }
+  ContextJni::ClearStashedJavaException clearStash{ctx, env};
   std::string fnName = jstringToCppString(env, functionName);
   std::string argStr = jstringToCppString(env, arg);
   char* resultOut = nullptr;
   char* error = nullptr;
   if (!HermesCore_callGlobalFunctionWithStringArg(
           ctx, fnName.c_str(), argStr.c_str(), &resultOut, &error)) {
+    if (ctx->throwPendingJavaException(env)) {
+      free(error);
+      return nullptr;
+    }
+    if (env->ExceptionCheck()) {
+      free(error);
+      return nullptr;
+    }
     throwJavaException(env, "java/lang/IllegalStateException", "%s",
                        error ? error : "callGlobalFunctionWithStringArg failed");
     free(error);
@@ -441,13 +477,23 @@ Java_app_cash_zipline_JsEngine_callRequireMethod(JNIEnv* env, jobject /*thiz*/,
                        "JsEngine instance was closed");
     return;
   }
+  ContextJni::ClearStashedJavaException clearStash{ctx, env};
   std::string modId = jstringToCppString(env, moduleId);
   std::string mtdName = jstringToCppString(env, methodName);
   char* error = nullptr;
   if (!HermesCore_callRequireMethod(ctx, modId.c_str(), mtdName.c_str(), &error)) {
+    if (ctx->throwPendingJavaException(env)) {
+      free(error);
+      return;
+    }
+    if (env->ExceptionCheck()) {
+      free(error);
+      return;
+    }
     throwJavaException(env, "java/lang/IllegalStateException", "%s",
                        error ? error : "callRequireMethod failed");
     free(error);
+    return;
   }
 }
 
@@ -503,6 +549,7 @@ Java_app_cash_zipline_JsEngine_warmUpModule(JNIEnv* env, jobject /*thiz*/,
                        "JsEngine instance was closed");
     return;
   }
+  ContextJni::ClearStashedJavaException clearStash{ctx, env};
   std::string modId = jstringToCppString(env, moduleId);
   std::string fnName = jstringToCppString(env, functionName);
   char* error = nullptr;

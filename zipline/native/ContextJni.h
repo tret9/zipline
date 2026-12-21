@@ -4,6 +4,7 @@
 #include "DirectChange.h"
 #include "hermes-core.h"
 
+#include <cassert>
 #include <jni.h>
 #include <memory>
 #include <string>
@@ -55,6 +56,23 @@ class ContextJni : public ContextBase {
                                bool throwOnUnsupportedType);
   void throwJsException(JNIEnv* env, jsi::JSError& error);
   jsi::Value throwJavaExceptionFromJs(JNIEnv* env);
+  // Drops any stashed Java throwable without re-throwing it. Top-level entries call this when they
+  // return, so an exception that guest code caught and swallowed does not outlive its turn.
+  void clearPendingJavaException(JNIEnv* env);
+  // Scopes the stash to one top-level entry point: asserts that no earlier turn leaked a throwable
+  // into this one, and drops whatever this turn stashed but never re-threw on every return path.
+  struct ClearStashedJavaException {
+    ContextJni* context;
+    JNIEnv* env;
+    ClearStashedJavaException(ContextJni* context, JNIEnv* env)
+        : context(context), env(env) {
+      assert(context->pendingJavaException == nullptr);
+    }
+    ~ClearStashedJavaException() { context->clearPendingJavaException(env); }
+  };
+  // Re-throws the stashed Java throwable verbatim on [env] and clears the stash. Returns false
+  // when nothing was stashed.
+  bool throwPendingJavaException(JNIEnv* env);
 
   bool hasPendingPlatformException() override;
 
@@ -143,7 +161,10 @@ class ContextJni : public ContextBase {
 
   void cacheDirectBridgeMethods(JNIEnv* env);
   void cacheDirectChangeSink(jobject sink);
-  void dispatchChangeToSink(JNIEnv* env, const DirectChange& ch);
+  // Returns true when the change was handed to the sink (the caller must still check for an
+  // exception the sink call itself left pending). Returns false when the change failed earlier
+  // and that failure is already reported, with the exception kept pending for the caller.
+  bool dispatchChangeToSink(JNIEnv* env, const DirectChange& ch);
   void deleteBridgeRefs(JNIEnv* env);
   jobject jsValueToJsonElement(JNIEnv* env, const jsi::Value& val);
   jobject jsArrayToJsonElement(JNIEnv* env, const jsi::Value& val);

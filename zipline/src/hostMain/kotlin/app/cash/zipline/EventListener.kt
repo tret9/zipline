@@ -52,6 +52,17 @@ abstract class EventListener {
   }
 
   /**
+   * Invoked when an uncaught exception escapes an asynchronous task launched on this [zipline]
+   * instance's internal scope, such as a guest `setTimeout` callback. Cancellation of tasks by
+   * [Zipline.close] is not reported.
+   *
+   * The default implementation logs the exception at the `"error"` level.
+   */
+  open fun uncaughtException(zipline: Zipline, exception: Throwable) {
+    app.cash.zipline.internal.log("error", "Zipline uncaught exception", exception)
+  }
+
+  /**
    * Invoked when a service is garbage collected without being closed.
    *
    * Note that this method may be invoked after [ziplineClosed].

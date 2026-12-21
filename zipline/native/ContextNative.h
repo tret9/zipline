@@ -14,7 +14,6 @@
 // method refs (see nativeMain/JsEngine.kt).
 typedef void* (*OutboundCallChannelCallFn)(void* context, const char* callJson);
 typedef int (*OutboundCallChannelDisconnectFn)(void* context, const char* instanceName);
-typedef void (*DirectChangeSinkFn)(void* context);
 
 // Per-change-type callbacks for the direct bridge host functions. Each is called
 // directly from the JS host-function lambdas so changes flow straight into
@@ -38,7 +37,6 @@ typedef void (*DirectSendChangesFn)(void* context);
 struct ContextNative : ContextBase {
   OutboundCallChannelCallFn outboundCallFn = nullptr;
   OutboundCallChannelDisconnectFn outboundDisconnectFn = nullptr;
-  DirectChangeSinkFn directSinkFn = nullptr;
   std::vector<DirectChange> pendingChanges;
   int removeCounter = 0;
 

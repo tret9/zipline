@@ -87,11 +87,6 @@ void HermesContext_setOutboundChannelCallbacks(void* context,
                                                 OutboundCallChannelCallFn callFn,
                                                 OutboundCallChannelDisconnectFn disconnectFn);
 
-// Direct Bridge Changes support. The sink is per-context; the context pointer is
-// passed back on invocation.
-typedef void (*DirectChangeSinkFn)(void* context);
-void HermesContext_setDirectChangeSink(void* context, DirectChangeSinkFn sinkFn);
-
 // Per-change-type direct callbacks (called from JS host-function lambdas).
 // Each callback writes into the Kotlin-side DirectChangeSink accumulator.
 void HermesContext_setDirectCreateCallback(void* context, void* fn);

@@ -96,13 +96,11 @@ private fun outboundChannelDisconnectCallback(context: COpaquePointer?, instance
     }
 }
 
-// Called from C++ when JS invokes finishChanges() on the Direct Bridge channel.
-// Delegates to directChangeSink.sendChanges() which flushes all accumulated
-// changes to the UI. The C++ side manages the pendingChanges list and
-// removeCounter internally; only the final sendChanges() call reaches Kotlin.
-private fun directChangeSinkSendChanges(context: COpaquePointer?) {
-    val sink = directChangeSinks.load()[context?.rawValue?.toLong() ?: return] ?: return
-    sink.sendChanges()
+/** Records a direct-bridge failure on the context so the C++ host function can throw a JS error. */
+private fun recordDirectBridgeError(context: COpaquePointer?, t: Throwable) {
+    val type = t::class.simpleName ?: "Throwable"
+    val message = t.message
+    HermesContext_setHostError(context, if (message != null) "$type: $message" else type)
 }
 
 // Recursive JSON serializer for Hermes JS values — equivalent to gogabr's jsValueToJsonElement
@@ -170,7 +168,8 @@ private fun hermesValueToJsonElement(context: COpaquePointer?, handle: Int): Jso
 private fun onDirectCreate(context: COpaquePointer?, id: Int, tag: Int) {
     try {
         directChangeSinks.load()[context?.rawValue?.toLong() ?: return]?.createCreate(id, tag)
-    } catch (_: Throwable) {
+    } catch (t: Throwable) {
+        recordDirectBridgeError(context, t)
     }
 }
 
@@ -179,7 +178,8 @@ private fun onDirectPropertyChange(context: COpaquePointer?, id: Int, widgetTag:
         val sink = directChangeSinks.load()[context?.rawValue?.toLong() ?: return] ?: return
         val value = hermesValueToJsonElement(context, valueHandle)
         sink.createPropertyChange(id, widgetTag, propertyTag, value)
-    } catch (_: Throwable) {
+    } catch (t: Throwable) {
+        recordDirectBridgeError(context, t)
     }
 }
 
@@ -188,7 +188,8 @@ private fun onDirectModifierChange(context: COpaquePointer?, id: Int, elementsHa
         val sink = directChangeSinks.load()[context?.rawValue?.toLong() ?: return] ?: return
         val elements = jsArrayToModifierElements(context, elementsHandle)
         sink.createModifierChange(id, elements)
-    } catch (_: Throwable) {
+    } catch (t: Throwable) {
+        recordDirectBridgeError(context, t)
     }
 }
 
@@ -215,21 +216,24 @@ private fun jsArrayToModifierElements(context: COpaquePointer?, elementsHandle: 
 private fun onDirectAdd(context: COpaquePointer?, id: Int, childrenTag: Int, childId: Int, index: Int) {
     try {
         directChangeSinks.load()[context?.rawValue?.toLong() ?: return]?.createAdd(id, childrenTag, childId, index)
-    } catch (_: Throwable) {
+    } catch (t: Throwable) {
+        recordDirectBridgeError(context, t)
     }
 }
 
 private fun onDirectRemove(context: COpaquePointer?, id: Int, childrenTag: Int, index: Int, detach: Int) {
     try {
         directChangeSinks.load()[context?.rawValue?.toLong() ?: return]?.createRemove(id, childrenTag, index, detach != 0)
-    } catch (_: Throwable) {
+    } catch (t: Throwable) {
+        recordDirectBridgeError(context, t)
     }
 }
 
 private fun onDirectMove(context: COpaquePointer?, id: Int, childrenTag: Int, fromIndex: Int, toIndex: Int, count: Int) {
     try {
         directChangeSinks.load()[context?.rawValue?.toLong() ?: return]?.createMove(id, childrenTag, fromIndex, toIndex, count)
-    } catch (_: Throwable) {
+    } catch (t: Throwable) {
+        recordDirectBridgeError(context, t)
     }
 }
 
@@ -237,22 +241,33 @@ private fun onDirectBridgeChange(context: COpaquePointer?, id: Int, jsValueHandl
     try {
         val sink = directChangeSinks.load()[context?.rawValue?.toLong() ?: return] ?: return
         val dispPtr = HermesBridge_getBridgeDispatch(context, jsValueHandle)
-        if (dispPtr == 0L) return
+        if (dispPtr == 0L) {
+            // No bridge dispatch metadata: fail loudly, naming the JavaScript class when the
+            // payload is an unbridged class instance, instead of dropping the change silently.
+            bridgeForAny(context, jsValueHandle)
+            throw ZiplineApiMismatchException("host bridge: BridgeChange payload is not a bridged object")
+        }
         val dispatchFn = dispPtr.toCPointer<CFunction<(COpaquePointer?, Int) -> COpaquePointer?>>()!!
         val ktObj = dispatchFn(context, jsValueHandle)!!.asStableRef<Any>().get()
         sink.createBridgeChange(id, ktObj)
-    } catch (_: Throwable) {
+    } catch (t: Throwable) {
+        recordDirectBridgeError(context, t)
     }
 }
 
 private fun onDirectSetRemoveDetach(context: COpaquePointer?, index: Int) {
-    directChangeSinks.load()[context?.rawValue?.toLong() ?: return]?.setRemoveDetach(index)
+    try {
+        directChangeSinks.load()[context?.rawValue?.toLong() ?: return]?.setRemoveDetach(index)
+    } catch (t: Throwable) {
+        recordDirectBridgeError(context, t)
+    }
 }
 
 private fun onDirectSendChanges(context: COpaquePointer?) {
     try {
         directChangeSinks.load()[context?.rawValue?.toLong() ?: return]?.sendChanges()
-    } catch (_: Throwable) {
+    } catch (t: Throwable) {
+        recordDirectBridgeError(context, t)
     }
 }
 
@@ -574,7 +589,16 @@ actual class JsEngine private constructor(
         HermesBridge_freeHandle(context, valueHandle)
       }
       val resultHandle = HermesBridge_callFunction(context, fnHandle, argsHandle)
-      if (resultHandle < 0) throw JsException("callGuestFunction: call to '$name' failed")
+      if (resultHandle < 0) {
+        val error = HermesContext_getLastError(context)?.toKString()
+        throw JsException(
+          if (error.isNullOrEmpty()) {
+            "callGuestFunction: call to '$name' failed"
+          } else {
+            "callGuestFunction: call to '$name' failed: $error"
+          },
+        )
+      }
       try {
         return bridgeForAny(context, resultHandle)
       } finally {
@@ -675,7 +699,6 @@ actual class JsEngine private constructor(
     HermesContext_setDirectSendChangesCallback(context, staticCFunction(::onDirectSendChanges))
 
     directChangeSinks.putValue(context.rawValue.toLong(), directChangeSink!!)
-    HermesContext_setDirectChangeSink(context, staticCFunction(::directChangeSinkSendChanges))
     val result = HermesContext_initDirectChangesChannel(contextPointer)
     if (result == 0) {
       val error = HermesContext_getLastError(contextPointer)
@@ -747,7 +770,6 @@ actual class JsEngine private constructor(
         HermesContext_setOutboundChannelCallbacks(contextPointer, null, null)
 
         directChangeSinks.removeValue(contextPointer.rawValue.toLong())
-        HermesContext_setDirectChangeSink(contextPointer, null)
       }
 
       HermesRuntime_destroy(contextPointer)

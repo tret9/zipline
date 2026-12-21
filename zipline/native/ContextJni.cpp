@@ -1,6 +1,7 @@
 #include "ContextJni.h"
 #include "JniUtf8.h"
 #include "common/intset-builtins.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -270,12 +271,6 @@ bool tryAsInt64(double d, int64_t& out) {
 }
 
 /**
- * Reports a pending Java exception and clears it. A conversion that failed leaves one pending;
- * continuing to call JNI with it pending aborts the VM, which hides the original failure, and the
- * caller is dropping the work item anyway. The message goes to logcat (Android) or stderr (JVM)
- * so the real cause stays visible.
- */
-/**
  * Reports a pending Java exception and puts the *same* throwable back.
  *
  * The sink paths bail rather than make another JNI call, which is right, but bailing quietly is not:
@@ -304,34 +299,6 @@ void reportAndKeepPendingException(JNIEnv* env, const char* what) {
     }
     env->ExceptionClear();
     if (env->Throw(pending) != JNI_OK) description += " (re-throwing it failed too)";
-    env->DeleteLocalRef(pending);
-  }
-#ifdef __ANDROID__
-  __android_log_print(ANDROID_LOG_ERROR, "BRIDGE", "%s: %s", what, description.c_str());
-#else
-  fprintf(stderr, "BRIDGE: %s: %s\n", what, description.c_str());
-#endif
-}
-
-void reportAndClearPendingException(JNIEnv* env, const char* what) {
-  if (!env->ExceptionCheck()) return;
-  jthrowable pending = env->ExceptionOccurred();
-  env->ExceptionClear();
-  std::string description;
-  if (pending != nullptr) {
-    jclass throwableClass = env->FindClass("java/lang/Throwable");
-    if (throwableClass != nullptr) {
-      jmethodID toString = env->GetMethodID(throwableClass, "toString", "()Ljava/lang/String;");
-      if (toString != nullptr) {
-        jstring text = static_cast<jstring>(env->CallObjectMethod(pending, toString));
-        if (!env->ExceptionCheck() && text != nullptr) {
-          description = zipline::jniStringToUtf8(env, text);
-        }
-        env->ExceptionClear();
-      }
-      env->DeleteLocalRef(throwableClass);
-    }
-    env->ExceptionClear();
     env->DeleteLocalRef(pending);
   }
 #ifdef __ANDROID__
@@ -469,6 +436,8 @@ ContextJni::~ContextJni() {
 }
 
 jobject ContextJni::execute(JNIEnv* env, jbyteArray byteCode, jstring fileName) {
+  // A throwable guest code swallowed inside this turn is dropped when the call returns.
+  ClearStashedJavaException clearStash{this, env};
   // Guest code that called into a host bridge may have left a Java exception pending. Every
   // further JNI call with one pending is undefined and aborts the VM, so report it and stop.
   if (env->ExceptionCheck()) return nullptr;
@@ -505,6 +474,8 @@ jobject ContextJni::evaluate(JNIEnv* env, jstring source, jstring fileName) {
                      "evaluate() is not available in lean Hermes build");
   return nullptr;
 #else
+  // A throwable guest code swallowed inside this turn is dropped when the call returns.
+  ClearStashedJavaException clearStash{this, env};
   // Guest code that called into a host bridge may have left a Java exception pending. Every
   // further JNI call with one pending is undefined and aborts the VM, so report it and stop.
   if (env->ExceptionCheck()) return nullptr;
@@ -776,6 +747,8 @@ jboolean ContextJni::hasGlobalFunction(JNIEnv* env, jstring name) {
 }
 
 jobject ContextJni::callGuestFunction(JNIEnv* env, jstring name, jobject argsList) {
+  // A throwable guest code swallowed inside this turn is dropped when the call returns.
+  ClearStashedJavaException clearStash{this, env};
   if (env->ExceptionCheck()) return nullptr;
   std::string functionName = toCppString(env, name);
   if (env->ExceptionCheck()) return nullptr;
@@ -875,6 +848,23 @@ void ContextJni::throwJsException(JNIEnv* env, jsi::JSError& error) {
   env->DeleteLocalRef(jStack);
 
   env->Throw(static_cast<jthrowable>(exception));
+}
+
+void ContextJni::clearPendingJavaException(JNIEnv* env) {
+  if (pendingJavaException) {
+    env->DeleteGlobalRef(pendingJavaException);
+    pendingJavaException = nullptr;
+  }
+}
+
+bool ContextJni::throwPendingJavaException(JNIEnv* env) {
+  if (!pendingJavaException) return false;
+  jobject local = env->NewLocalRef(pendingJavaException);
+  env->DeleteGlobalRef(pendingJavaException);
+  pendingJavaException = nullptr;
+  env->Throw(static_cast<jthrowable>(local));
+  env->DeleteLocalRef(local);
+  return true;
 }
 
 jsi::Value ContextJni::throwJavaExceptionFromJs(JNIEnv* env) {
@@ -1149,13 +1139,18 @@ jobject ContextJni::jsObjectToJsonElement(JNIEnv* env, const jsi::Value& val) {
     std::string key = propName.asString(*runtime).utf8(*runtime);
     jsi::Value propVal = obj.getProperty(*runtime, key.c_str());
     jstring keyJava = zipline::utf8ToJniString(env, key);
+    if (env->ExceptionCheck()) break;
     jobject jsonElement = jsValueToJsonElement(env, propVal);
-    if (keyJava != nullptr) env->DeleteLocalRef(keyJava);
-    if (jsonElement != nullptr) {
+    if (!env->ExceptionCheck() && jsonElement != nullptr && keyJava != nullptr) {
       env->CallBooleanMethod(keysList, arrayListAdd, keyJava);
-      env->CallBooleanMethod(valuesList, arrayListAdd, jsonElement);
-      env->DeleteLocalRef(jsonElement);
+      if (!env->ExceptionCheck()) {
+        env->CallBooleanMethod(valuesList, arrayListAdd, jsonElement);
+      }
     }
+    // Delete the key after the last use: passing a deleted local reference to a JNI call aborts
+    // the VM under -Xcheck:jni and CheckJNI.
+    if (!env->ExceptionCheck() && keyJava != nullptr) env->DeleteLocalRef(keyJava);
+    if (!env->ExceptionCheck() && jsonElement != nullptr) env->DeleteLocalRef(jsonElement);
   }
 
   if (env->ExceptionCheck()) {
@@ -1170,7 +1165,7 @@ jobject ContextJni::jsObjectToJsonElement(JNIEnv* env, const jsi::Value& val) {
   return result;
 }
 
-void ContextJni::dispatchChangeToSink(JNIEnv* env, const DirectChange& ch) {
+bool ContextJni::dispatchChangeToSink(JNIEnv* env, const DirectChange& ch) {
   switch (ch.type) {
     case DirectChangeType::Create:
       env->CallVoidMethod(directChangeSink, directSinkCreateCreate, ch.id, ch.field1);
@@ -1179,11 +1174,11 @@ void ContextJni::dispatchChangeToSink(JNIEnv* env, const DirectChange& ch) {
       jobject jsonElement = jsValueToJsonElement(env, *ch.jsValue);
       if (env->ExceptionCheck()) {
         reportAndKeepPendingException(env, "host bridge: dropping a property change");
-        return;
+        return false;
       }  // see the comment at the ModifierChange case below
       env->CallVoidMethod(directChangeSink, directSinkCreatePropertyChange,
                           ch.id, ch.field1, ch.field2, jsonElement);
-      if (jsonElement) env->DeleteLocalRef(jsonElement);
+      if (!env->ExceptionCheck() && jsonElement) env->DeleteLocalRef(jsonElement);
       break;
     }
     case DirectChangeType::ModifierChange: {
@@ -1192,7 +1187,10 @@ void ContextJni::dispatchChangeToSink(JNIEnv* env, const DirectChange& ch) {
       // and the pair() beneath it was then constructed on top of the pending exception. ART aborts
       // on that and prints the abort, not the cause; the cause was already named correctly.
       jobject elementsList = env->NewObject(arrayListClass, arrayListInit);
-      if (env->ExceptionCheck()) return;
+      if (env->ExceptionCheck()) {
+        reportAndKeepPendingException(env, "host bridge: dropping a modifier change");
+        return false;
+      }
       if (ch.jsValue && ch.jsValue->isObject() && ch.jsValue->asObject(*runtime).isArray(*runtime)) {
         jsi::Array arr = ch.jsValue->asObject(*runtime).asArray(*runtime);
         size_t numElements = arr.length(*runtime);
@@ -1215,12 +1213,11 @@ void ContextJni::dispatchChangeToSink(JNIEnv* env, const DirectChange& ch) {
         }
       }
       if (env->ExceptionCheck()) {
-        env->DeleteLocalRef(elementsList);
         reportAndKeepPendingException(env, "host bridge: dropping a modifier change");
-        return;
+        return false;
       }
       env->CallVoidMethod(directChangeSink, directSinkCreateModifierChange, ch.id, elementsList);
-      env->DeleteLocalRef(elementsList);
+      if (!env->ExceptionCheck()) env->DeleteLocalRef(elementsList);
       break;
     }
     case DirectChangeType::Add:
@@ -1234,83 +1231,119 @@ void ContextJni::dispatchChangeToSink(JNIEnv* env, const DirectChange& ch) {
       env->CallVoidMethod(directChangeSink, directSinkCreateMove, ch.id, ch.field1, ch.field2, ch.field3, ch.count);
       break;
     case DirectChangeType::BridgeChange: {
-      if (!ch.jsValue || !ch.jsValue->isObject()) return;
       jsi::Runtime& rt = getRuntime();
-      jsi::Object obj = ch.jsValue->asObject(rt);
-      jsi::Value lowVal = obj.getProperty(rt, "bridge_dispatch_low");
-      jsi::Value highVal = obj.getProperty(rt, "bridge_dispatch_high");
-      if (!lowVal.isUndefined() && !highVal.isUndefined()) {
-        int32_t low = static_cast<int32_t>(lowVal.asNumber());
-        int32_t high = static_cast<int32_t>(highVal.asNumber());
-        intptr_t ptr = (static_cast<intptr_t>(high) << 32) |
-                       static_cast<intptr_t>(static_cast<uint32_t>(low));
-        JniBridgeDispatch* disp = reinterpret_cast<JniBridgeDispatch*>(ptr);
-        jobject uiChange = disp->toJavaObject(env, rt, *ch.jsValue);
-        if (!uiChange) {
-          // The generated converter failed. Report why and clear it: the change is dropped
-          // either way, and a pending exception left behind would abort the VM at the next JNI
-          // call, far from the cause (and hide it).
-          reportAndClearPendingException(
-              env, "host bridge: cannot decode a bridge change payload");
-          return;
-        }
-        env->CallVoidMethod(directChangeSink, directSinkCreateBridgeChange, ch.id, uiChange);
-        env->DeleteLocalRef(uiChange);
+      if (!ch.jsValue || !ch.jsValue->isObject()) {
+        jsiThrowApiMismatch(env, "host bridge: BridgeChange payload is not a bridged object");
+        return false;
       }
+      intptr_t ptr = jsi_get_bridge_dispatch(rt, *ch.jsValue);
+      if (ptr == 0) {
+        // No bridge dispatch metadata: reuse the loud unbridged-class diagnostic so the guest
+        // learns which JavaScript class was refused instead of the change vanishing silently.
+        jsi_value_to_boxed(env, rt, *ch.jsValue, /*loud=*/true);
+        if (!env->ExceptionCheck()) {
+          jsiThrowApiMismatch(env, "host bridge: BridgeChange payload is not a bridged object");
+        }
+        return false;
+      }
+      JniBridgeDispatch* disp = reinterpret_cast<JniBridgeDispatch*>(ptr);
+      jobject uiChange = disp->toJavaObject(env, rt, *ch.jsValue);
+      if (!uiChange) {
+        // Keep the converter's exception pending so the flush aborts the JavaScript turn with
+        // the mismatch diagnostic instead of dropping the change and carrying on.
+        if (env->ExceptionCheck()) {
+          reportAndKeepPendingException(env, "host bridge: cannot decode a bridge change payload");
+        } else {
+          jsiThrowApiMismatch(env, "host bridge: cannot decode a bridge change payload");
+        }
+        return false;
+      }
+      // The converter can hand back a value and still leave a Java exception pending (a generated
+      // converter that catches-as-rethrows, for instance). Calling the sink on top of a pending
+      // exception is the VM abort this whole path exists to prevent, so check before the call.
+      if (env->ExceptionCheck()) {
+        reportAndKeepPendingException(env, "host bridge: cannot decode a bridge change payload");
+        return false;
+      }
+      env->CallVoidMethod(directChangeSink, directSinkCreateBridgeChange, ch.id, uiChange);
+      if (!env->ExceptionCheck()) env->DeleteLocalRef(uiChange);
       break;
     }
   }
+  return true;
 }
 
 void ContextJni::flushPendingBatch(JNIEnv* env, int toFlush) {
+  if (toFlush <= 0) return;
   if (directChangeSink == nullptr) {
-    pendingChanges.erase(pendingChanges.begin(), pendingChanges.begin() + toFlush);
+    int drop = std::min(toFlush, static_cast<int>(pendingChanges.size()));
+    pendingChanges.erase(pendingChanges.begin(), pendingChanges.begin() + drop);
     return;
   }
+  // Take ownership of the buffered changes up front so a C++ unwind from a decode (jsi::JSIException)
+  // cannot leave a half-dispatched batch behind for the next flush.
+  std::vector<DirectChange> batch;
+  batch.swap(pendingChanges);
 
-  for (int i = 0; i < toFlush; i++) {
-    dispatchChangeToSink(env, pendingChanges[i]);
+  int count = std::min(toFlush, static_cast<int>(batch.size()));
+  bool dispatchedToSink = false;
+  for (int i = 0; i < count; i++) {
+    dispatchedToSink = dispatchChangeToSink(env, batch[i]);
     if (env->ExceptionCheck()) {
       // Half a batch reached the sink and the rest never will. Say so, and keep the exception: a host
-      // that stopped painting looks from outside exactly like one still waiting for data.
-      reportAndKeepPendingException(env, "host bridge: change batch truncated");
+      // that stopped painting looks from outside exactly like one still waiting for data. The
+      // dispatch that failed already named itself, so only report when the sink's own call threw.
+      if (dispatchedToSink) {
+        reportAndKeepPendingException(env, "host bridge: change batch truncated");
+      }
       break;
     }
   }
   // Only the dispatch is guarded. `sendBatch` is what makes the sink apply what it was given, so
   // skipping it on any path -- as a previous revision of these two functions did, which is how this
-  // comment came to exist -- means the host receives changes and never paints them.
-  if (!env->ExceptionCheck()) {
-    env->CallVoidMethod(directChangeSink, directSinkSendBatch);
+  // comment came to exist -- means the host receives changes and never paints them. When the
+  // dispatch itself failed, the half-batch is discarded and the exception kept pending for the
+  // caller to turn into a JS error.
+  if (env->ExceptionCheck()) return;
+  env->CallVoidMethod(directChangeSink, directSinkSendBatch);
+  if (env->ExceptionCheck()) return;
+  // Preserve any changes past the flushed prefix; the batch itself is now consumed.
+  if (static_cast<size_t>(count) < batch.size()) {
+    pendingChanges.reserve(batch.size() - count);
+    for (size_t i = count; i < batch.size(); i++) {
+      pendingChanges.push_back(std::move(batch[i]));
+    }
   }
-  pendingChanges.erase(pendingChanges.begin(), pendingChanges.begin() + toFlush);
 }
 
 void ContextJni::finishFlushPending(JNIEnv* env) {
-  int remaining = (int)pendingChanges.size();
-  if (remaining == 0) return;
+  // Take ownership up front so a C++ unwind from a decode cannot leave stale changes behind.
+  std::vector<DirectChange> batch;
+  batch.swap(pendingChanges);
+  if (batch.empty()) return;
+  if (directChangeSink == nullptr) return;
 
-  if (directChangeSink == nullptr) {
-    pendingChanges.clear();
-    return;
-  }
-
-  for (int i = 0; i < remaining; i++) {
-    dispatchChangeToSink(env, pendingChanges[i]);
+  bool dispatchedToSink = false;
+  for (size_t i = 0; i < batch.size(); i++) {
+    dispatchedToSink = dispatchChangeToSink(env, batch[i]);
     if (env->ExceptionCheck()) break;
   }
   if (env->ExceptionCheck()) {
-    reportAndKeepPendingException(env, "host bridge: changes dropped before send");
-  } else {
-    env->CallVoidMethod(directChangeSink, directSinkSendChanges);
+    if (dispatchedToSink) {
+      reportAndKeepPendingException(env, "host bridge: changes dropped before send");
+    }
+    return;
   }
-  pendingChanges.clear();
+  env->CallVoidMethod(directChangeSink, directSinkSendChanges);
 }
 
 static inline void flushIfBatchFull(ContextJni* context) {
   if ((int)context->pendingChanges.size() >= DIRECT_BRIDGE_BATCH_SIZE) {
     auto env = context->getEnv();
-    if (env) context->flushPendingBatch(env, DIRECT_BRIDGE_BATCH_SIZE);
+    if (env) {
+      context->flushPendingBatch(env, DIRECT_BRIDGE_BATCH_SIZE);
+      if (env->ExceptionCheck()) context->throwJavaExceptionFromJs(env);
+    }
   }
 }
 
@@ -1411,6 +1444,9 @@ static jsi::Value directSetRemoveDetach(
   auto env = context->getEnv();
   if (env != nullptr && context->directChangeSink != nullptr) {
     env->CallVoidMethod(context->directChangeSink, context->directSinkSetRemoveDetach, idx);
+    if (env->ExceptionCheck()) {
+      return context->throwJavaExceptionFromJs(env);
+    }
   }
   return jsi::Value::undefined();
 }
@@ -1438,6 +1474,9 @@ static jsi::Value directFinishChangesCallback(
   if (!env) return jsi::Value::undefined();
 
   context->finishFlushPending(env);
+  if (env->ExceptionCheck()) {
+    return context->throwJavaExceptionFromJs(env);
+  }
   return jsi::Value::undefined();
 }
 

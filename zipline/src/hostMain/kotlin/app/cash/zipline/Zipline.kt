@@ -36,7 +36,9 @@ import kotlin.reflect.KClass
 import kotlin.reflect.cast
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.serialization.json.Json
@@ -213,11 +215,25 @@ actual class Zipline private constructor(
       val jsEngine = JsEngine.create()
       initModuleLoader(jsEngine)
 
-      val scope = CoroutineScope(dispatcher)
-      val result = Zipline(jsEngine, serializersModule, dispatcher, scope, eventListener)
+      var result: Zipline? = null
+      val scope = CoroutineScope(
+        SupervisorJob() + dispatcher + CoroutineExceptionHandler { _, throwable ->
+          // Cancellation during Zipline.close() is expected teardown, not a session failure.
+          if (throwable !is CancellationException) {
+            val zipline = result
+            if (zipline != null) {
+              zipline.eventListener.uncaughtException(zipline, throwable)
+            } else {
+              app.cash.zipline.internal.log("error", "Zipline uncaught exception", throwable)
+            }
+          }
+        },
+      )
+      val created = Zipline(jsEngine, serializersModule, dispatcher, scope, eventListener)
+      result = created
       cdpAttachIfEnabled(jsEngine, scope)
-      eventListener.ziplineCreated(result)
-      return result
+      eventListener.ziplineCreated(created)
+      return created
     }
   }
 }

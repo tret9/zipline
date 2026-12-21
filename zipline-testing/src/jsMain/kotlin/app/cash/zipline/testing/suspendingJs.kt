@@ -52,6 +52,25 @@ fun unblockSuspendingJs() {
   mutex.unlock()
 }
 
+/**
+ * Calls a host suspending service that never resumes. The guest call is still in flight when the
+ * host closes its Zipline.
+ */
+@JsExport
+fun callHostAwaitForever() {
+  val service = zipline.take<SuspendingEchoService>("jvmAwaitForeverService")
+  GlobalScope.launch(start = CoroutineStart.UNDISPATCHED) {
+    awaitForeverResult = try {
+      service.suspendingEcho(EchoRequest("await forever")).message
+    } catch (e: Exception) {
+      e.toString()
+    }
+  }
+}
+
+@JsExport
+var awaitForeverResult: String? = null
+
 @OptIn(DelicateCoroutinesApi::class)
 @JsExport
 fun callSuspendingEchoService(message: String) {
