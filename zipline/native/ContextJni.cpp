@@ -2,8 +2,10 @@
 #include "JniUtf8.h"
 #include "common/intset-builtins.h"
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #ifdef __ANDROID__
@@ -31,6 +33,11 @@
 #include <utility>
 
 namespace jsi = facebook::jsi;
+
+// Property attached to the JS Error object thrown for a stashed Java throwable. Its numeric value
+// is ContextJni::pendingJavaExceptionToken, so the boundary can tell that exact error still
+// unwinding from a different JS error thrown after the guest caught the stashed one.
+static constexpr const char* kStashedJavaErrorMarker = "__ziplineStashedJavaThrowable";
 
 static std::vector<std::pair<std::string, jobject(*)(JNIEnv*,jsi::Runtime&,const jsi::Value&)>> bridgeTable;
 static std::vector<void(*)(JNIEnv*)> bridgeInits;
@@ -575,22 +582,32 @@ void ContextJni::gc(JNIEnv* /*env*/) {
 }
 
 InboundCallChannel* ContextJni::getInboundCallChannel(JNIEnv* env, jstring name) {
+  // A throwable guest code swallowed inside this turn is dropped when the call returns.
+  ClearStashedJavaException clearStash{this, env};
+  if (env->ExceptionCheck()) return nullptr;
   std::string serviceName = toCppString(env, name);
+  if (env->ExceptionCheck()) return nullptr;
 
-  jsi::Value obj = runtime->global().getProperty(*runtime, serviceName.c_str());
+  jsi::Value obj;
+  try {
+    // Reading the global can run a guest getter or Proxy trap, so it is guest code the host
+    // cannot predict the outcome of.
+    obj = runtime->global().getProperty(*runtime, serviceName.c_str());
+  } catch (const jsi::JSError& e) {
+    throwJsException(env, const_cast<jsi::JSError&>(e));
+    return nullptr;
+  } catch (const jsi::JSIException& e) {
+    throwJsExceptionFmt(env, this, "getInboundCallChannel failed: %s", e.what());
+    return nullptr;
+  } catch (const std::exception& e) {
+    throwJsExceptionFmt(env, this, "getInboundCallChannel failed: %s", e.what());
+    return nullptr;
+  }
 
   InboundCallChannel* inbound = nullptr;
   if (obj.isObject()) {
     inbound = new InboundCallChannel(serviceName);
-    if (!env->ExceptionCheck()) {
-      inboundChannels.push_back(inbound);
-    } else {
-      delete inbound;
-      inbound = nullptr;
-    }
-  } else if (env->ExceptionCheck()) {
-    // JSI doesn't expose JS exceptions the way QuickJS did; if one is in
-    // flight, propagate it.
+    inboundChannels.push_back(inbound);
   } else {
     const char* msg = obj.isUndefined()
                           ? "A global JavaScript object called %s was not found. "
@@ -603,23 +620,42 @@ InboundCallChannel* ContextJni::getInboundCallChannel(JNIEnv* env, jstring name)
 }
 
 void ContextJni::setOutboundCallChannel(JNIEnv* env, jstring name, jobject callChannel) {
+  // A throwable guest code swallowed inside this turn is dropped when the call returns.
+  ClearStashedJavaException clearStash{this, env};
+  if (env->ExceptionCheck()) return;
   std::string serviceName = toCppString(env, name);
+  if (env->ExceptionCheck()) return;
 
-  jsi::Object globalObject = runtime->global();
+  try {
+    jsi::Runtime& rt = *runtime;
+    jsi::Object globalObject = rt.global();
 
-  if (!globalObject.getProperty(*runtime, serviceName.c_str()).isUndefined()) {
-    throwJavaException(env, "java/lang/IllegalArgumentException",
-                       "A global object called %s already exists",
-                       serviceName.c_str());
+    // Both the read and the write below run guest code: an accessor or Proxy trap on globalThis can
+    // throw, and a C++ exception escaping into the JNI frame would abort the process.
+    if (!globalObject.getProperty(rt, serviceName.c_str()).isUndefined()) {
+      throwJavaException(env, "java/lang/IllegalArgumentException",
+                         "A global object called %s already exists",
+                         serviceName.c_str());
+      return;
+    }
+
+    jsi::Object jsObj = jsi::Object(rt);
+    std::unique_ptr<OutboundCallChannelJni> occ(
+        new OutboundCallChannelJni(this, env, serviceName, callChannel, jsObj));
+    globalObject.setProperty(rt, serviceName.c_str(), jsObj);
+
+    // Store the OutboundCallChannel so its destructor runs at Context teardown.
+    outboundChannels.push_back(occ.release());
+  } catch (const jsi::JSError& e) {
+    throwJsException(env, const_cast<jsi::JSError&>(e));
+    return;
+  } catch (const jsi::JSIException& e) {
+    throwJsExceptionFmt(env, this, "setOutboundCallChannel failed: %s", e.what());
+    return;
+  } catch (const std::exception& e) {
+    throwJsExceptionFmt(env, this, "setOutboundCallChannel failed: %s", e.what());
     return;
   }
-
-  jsi::Object jsObj = jsi::Object(*runtime);
-  auto* occ = new OutboundCallChannelJni(this, env, serviceName, callChannel, jsObj);
-  globalObject.setProperty(*runtime, serviceName.c_str(), jsObj);
-
-  // Store the OutboundCallChannel so its destructor runs at Context teardown.
-  outboundChannels.push_back(occ);
 }
 
 // The padded public entry: no C++ exception may escape into the JNI frame, where it would
@@ -733,6 +769,8 @@ bool ContextJni::hasPendingPlatformException() {
 }
 
 jboolean ContextJni::hasGlobalFunction(JNIEnv* env, jstring name) {
+  // A throwable guest code swallowed inside this turn is dropped when the call returns.
+  ClearStashedJavaException clearStash{this, env};
   if (env->ExceptionCheck()) return JNI_FALSE;
   std::string functionName = toCppString(env, name);
   if (env->ExceptionCheck()) return JNI_FALSE;
@@ -742,6 +780,14 @@ jboolean ContextJni::hasGlobalFunction(JNIEnv* env, jstring name) {
     return JNI_TRUE;
   } catch (const jsi::JSError& e) {
     throwJsException(env, const_cast<jsi::JSError&>(e));
+    return JNI_FALSE;
+  } catch (const jsi::JSIException& e) {
+    // A guest getter can fail without producing a JSError; a C++ exception escaping into the JNI
+    // frame would abort the process instead of reporting anything.
+    throwJsExceptionFmt(env, this, "hasGlobalFunction failed: %s", e.what());
+    return JNI_FALSE;
+  } catch (const std::exception& e) {
+    throwJsExceptionFmt(env, this, "hasGlobalFunction failed: %s", e.what());
     return JNI_FALSE;
   }
 }
@@ -813,11 +859,17 @@ void ContextJni::throwJsException(JNIEnv* env, jsi::JSError& error) {
   // throwable, re-throw that one verbatim. The Kotlin test suite
   // asserts on the exact Java exception class (e.g.
   // UnsupportedOperationException), so we can't just translate to a
-  // JsException.
-  if (pendingJavaException) {
+  // JsException. Only the error object thrown for that stash is the stashed
+  // throwable: if the guest caught it and a different error is escaping now,
+  // the new error wins and the swallowed stash is dropped.
+  if (pendingJavaException && isStashedJavaError(error)) {
+    // Reading the stack back, and the call that attaches it below, are JNI calls: one made while
+    // another exception is pending is undefined, and on Android it aborts the process.
+    if (env->ExceptionCheck()) env->ExceptionClear();
     jobject local = env->NewLocalRef(pendingJavaException);
     env->DeleteGlobalRef(pendingJavaException);
     pendingJavaException = nullptr;
+    pendingJavaExceptionToken = 0;
 
     // Splice the JS frames into the Java exception's stack so the unified
     // trace shows where in JS the failing host call was made. This mirrors
@@ -833,9 +885,22 @@ void ContextJni::throwJsException(JNIEnv* env, jsi::JSError& error) {
       env->DeleteLocalRef(jStack);
     }
 
+    // Attaching the stack is best effort; if it raised something, the stashed throwable is what
+    // the caller is owed, so clear the way and throw it.
+    if (env->ExceptionCheck()) env->ExceptionClear();
     env->Throw(static_cast<jthrowable>(local));
     env->DeleteLocalRef(local);
     return;
+  }
+  if (pendingJavaException) {
+    // The stashed host throwable was caught (or replaced) and a different error is escaping; it is
+    // the error the caller is owed, so drop the swallowed stash.
+    clearPendingJavaException(env);
+  }
+
+  // Everything below is a JNI call, and one made with an exception pending is undefined.
+  if (env->ExceptionCheck()) {
+    env->ExceptionClear();
   }
 
   jstring jMessage = zipline::utf8ToJniString(env, message);
@@ -855,13 +920,63 @@ void ContextJni::clearPendingJavaException(JNIEnv* env) {
     env->DeleteGlobalRef(pendingJavaException);
     pendingJavaException = nullptr;
   }
+  pendingJavaExceptionToken = 0;
+}
+
+bool ContextJni::isStashedJavaError(const jsi::JSError& error) {
+  if (pendingJavaException == nullptr || pendingJavaExceptionToken == 0 || !runtime) return false;
+  if (!error.value().isObject()) return false;
+  try {
+    jsi::Value marker =
+        error.value().asObject(*runtime).getProperty(*runtime, kStashedJavaErrorMarker);
+    return marker.isNumber() &&
+        static_cast<uint64_t>(marker.asNumber()) == pendingJavaExceptionToken;
+  } catch (const jsi::JSIException&) {
+    return false;
+  }
+}
+
+ContextJni::ClearStashedJavaException::ClearStashedJavaException(ContextJni* context, JNIEnv* env)
+    : context(context), env(env), saved(context->pendingJavaException),
+      savedToken(context->pendingJavaExceptionToken) {
+  // The stash belongs to the turn that set it. Anything left here when a top-level turn starts was
+  // set in an earlier turn that already returned, so nobody can report it to anyone any more.
+  context->pendingJavaException = nullptr;
+  context->pendingJavaExceptionToken = 0;
+  const bool isTopLevel = (context->turnDepth++ == 0);
+  if (isTopLevel && saved != nullptr) {
+    jsiLogBridgeError("ClearStashedJavaException: leaked pendingJavaException at top-level entry");
+#ifndef HERMESVM_LEAN
+    // Every JVM host run and every full-engine Android build lands here. Failing loudly is the
+    // point: a JS-thread entry that is missing this guard would otherwise misattribute its
+    // failure to whatever turn comes next, which is far harder to read than an abort.
+    std::abort();
+#else
+    // Lean Hermes ships in end-user Android apps; recover instead of taking the app down.
+    // DeleteGlobalRef is legal while a JNI exception is pending, as it is below.
+    env->DeleteGlobalRef(saved);
+    saved = nullptr;
+    savedToken = 0;
+#endif
+  }
+}
+
+ContextJni::ClearStashedJavaException::~ClearStashedJavaException() {
+  context->clearPendingJavaException(env);
+  context->pendingJavaException = saved;
+  context->pendingJavaExceptionToken = savedToken;
+  --context->turnDepth;
 }
 
 bool ContextJni::throwPendingJavaException(JNIEnv* env) {
   if (!pendingJavaException) return false;
+  // A JNI exception still pending from the failed turn makes every call below illegal, and
+  // `Throw` itself does nothing useful on top of one. The stashed throwable is the real report.
+  if (env->ExceptionCheck()) env->ExceptionClear();
   jobject local = env->NewLocalRef(pendingJavaException);
   env->DeleteGlobalRef(pendingJavaException);
   pendingJavaException = nullptr;
+  pendingJavaExceptionToken = 0;
   env->Throw(static_cast<jthrowable>(local));
   env->DeleteLocalRef(local);
   return true;
@@ -879,6 +994,7 @@ jsi::Value ContextJni::throwJavaExceptionFromJs(JNIEnv* env) {
     env->DeleteGlobalRef(pendingJavaException);
   }
   pendingJavaException = static_cast<jthrowable>(env->NewGlobalRef(pending));
+  pendingJavaExceptionToken = ++nextJavaExceptionToken;
 
   // Build a JS-visible error message carrying the Java exception's
   // toString(). This shows up in the JS error stack trace.
@@ -891,8 +1007,20 @@ jsi::Value ContextJni::throwJavaExceptionFromJs(JNIEnv* env) {
   // Throw a JS error from C++. The outer try/catch around
   // evaluateJavaScript / evaluatePreparedJavaScript catches this as a
   // jsi::JSError; the catch handler calls throwJsException which then
-  // re-raises the original Java throwable.
-  throw jsi::JSError(*runtime, cpp);
+  // re-raises the original Java throwable when this exact error object is
+  // still the one unwinding.
+  jsi::JSError error(*runtime, cpp);
+  if (error.value().isObject()) {
+    try {
+      error.value().asObject(*runtime).setProperty(
+          *runtime, kStashedJavaErrorMarker,
+          jsi::Value(static_cast<double>(pendingJavaExceptionToken)));
+    } catch (const jsi::JSIException&) {
+      // The marker is an identity hint only; failing to attach it leaves the old stash-first
+      // behaviour rather than breaking the host exception propagation itself.
+    }
+  }
+  throw error;
 }
 
 JNIEnv* ContextJni::getEnv() const {
@@ -959,6 +1087,9 @@ void ContextJni::throwJsError(jsi::JSError& error) {
 void ContextJni::throwJsException(const std::string& message) {
   JNIEnv* env = getEnv();
   if (env) {
+    // Built from a stack that already gave way; the message is the only report left, and a JNI
+    // call made on top of a pending exception would turn it into an abort.
+    if (env->ExceptionCheck()) env->ExceptionClear();
     jstring jMsg = zipline::utf8ToJniString(env, message);
     jobject exception = env->NewObject(jsExceptionClass, jsExceptionConstructor, jMsg, nullptr);
     env->DeleteLocalRef(jMsg);
@@ -1489,14 +1620,29 @@ static jsi::Value directChangesLengthCallback(
 
 void ContextJni::initDirectChangesChannel(JNIEnv* env, jobject directChangeSink) {
   if (!directChangeSink) return;
-    cacheDirectChangeSink(directChangeSink);
-    cacheDirectBridgeMethods(env);
+  // A throwable guest code swallowed inside this turn is dropped when the call returns.
+  ClearStashedJavaException clearStash{this, env};
+  if (env->ExceptionCheck()) return;
+  cacheDirectChangeSink(directChangeSink);
+  cacheDirectBridgeMethods(env);
   if (!this->directBridgeClass) {
     // Redwood is not on the classpath; leave the direct bridge channel uninstalled
     // rather than exposing a channel whose flush would crash.
     return;
   }
 
+  try {
+    installDirectChangesChannel();
+  } catch (const jsi::JSError& e) {
+    throwJsException(env, const_cast<jsi::JSError&>(e));
+  } catch (const jsi::JSIException& e) {
+    throwJsExceptionFmt(env, this, "initDirectChangesChannel failed: %s", e.what());
+  } catch (const std::exception& e) {
+    throwJsExceptionFmt(env, this, "initDirectChangesChannel failed: %s", e.what());
+  }
+}
+
+void ContextJni::installDirectChangesChannel() {
   jsi::Runtime& rt = *runtime;
   jsi::Object globalObject = rt.global();
 

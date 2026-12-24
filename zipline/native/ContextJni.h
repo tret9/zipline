@@ -4,7 +4,7 @@
 #include "DirectChange.h"
 #include "hermes-core.h"
 
-#include <cassert>
+#include <cstdint>
 #include <jni.h>
 #include <memory>
 #include <string>
@@ -59,16 +59,24 @@ class ContextJni : public ContextBase {
   // Drops any stashed Java throwable without re-throwing it. Top-level entries call this when they
   // return, so an exception that guest code caught and swallowed does not outlive its turn.
   void clearPendingJavaException(JNIEnv* env);
-  // Scopes the stash to one top-level entry point: asserts that no earlier turn leaked a throwable
-  // into this one, and drops whatever this turn stashed but never re-threw on every return path.
+
+  // True when [error] is the JS error object thrown for the currently stashed Java throwable;
+  // false when guest code caught that error and a different error is now escaping.
+  bool isStashedJavaError(const jsi::JSError& error) override;
+  // Scopes the stash to one entry point: moves whatever the turn before it left behind out of the
+  // way on entry, and drops what this turn stashed but never re-threw on every return path. A
+  // re-entrant turn (the host called back out of guest JavaScript, which called the host again)
+  // starts with a clean stash and hands the outer turn's stash back on exit, so an inner failure
+  // can neither consume nor clobber an outer throwable that is still unwinding.
   struct ClearStashedJavaException {
     ContextJni* context;
     JNIEnv* env;
-    ClearStashedJavaException(ContextJni* context, JNIEnv* env)
-        : context(context), env(env) {
-      assert(context->pendingJavaException == nullptr);
-    }
-    ~ClearStashedJavaException() { context->clearPendingJavaException(env); }
+    jthrowable saved;
+    uint64_t savedToken;
+    ClearStashedJavaException(ContextJni* context, JNIEnv* env);
+    ~ClearStashedJavaException();
+    ClearStashedJavaException(const ClearStashedJavaException&) = delete;
+    ClearStashedJavaException& operator=(const ClearStashedJavaException&) = delete;
   };
   // Re-throws the stashed Java throwable verbatim on [env] and clears the stash. Returns false
   // when nothing was stashed.
@@ -88,6 +96,14 @@ class ContextJni : public ContextBase {
   // throwJavaExceptionFromJs (after ExceptionClear), consumed and reset
   // by throwJsException when the wrapping JS error is observed.
   jthrowable pendingJavaException;
+  // Identity of the stash: the token is embedded in the JS Error object thrown for
+  // pendingJavaException so the outer boundary can tell that exact error still escaping from a
+  // new JS error thrown after the guest caught the stashed one. 0 means no token.
+  uint64_t pendingJavaExceptionToken = 0;
+  uint64_t nextJavaExceptionToken = 0;
+  // Nesting depth of the entry points below: 0 at the top level, > 0 while a host callback
+  // re-enters the engine on this same thread. Only the JS thread touches it.
+  int turnDepth = 0;
 
   JNIEnv* getEnv() const;
 
@@ -171,6 +187,9 @@ class ContextJni : public ContextBase {
   jobject jsObjectToJsonElement(JNIEnv* env, const jsi::Value& val);
   void flushPendingBatch(JNIEnv* env, int toFlush);
   void finishFlushPending(JNIEnv* env);
+  // Publishes the direct-changes host functions on globalThis. The caller holds the turn guard and
+  // the landing pad: every setProperty here runs a guest setter if one was installed.
+  void installDirectChangesChannel();
   void initDirectChangesChannel(JNIEnv* env, jobject directChangeSink);
 
   std::unordered_map<std::string, jclass> globalReferences;

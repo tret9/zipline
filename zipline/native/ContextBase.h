@@ -49,6 +49,19 @@ struct ContextBase {
   // Platforms without such an exception (Kotlin/Native) never report one.
   virtual bool hasPendingPlatformException();
 
+  // True when [error] is the JS error object thrown for this platform's stashed throwable
+  // (JNI: a Java throwable waiting to be re-thrown verbatim). A JS error that the guest caught
+  // and replaced with a different error is not the stashed one. Platforms without a stash
+  // return false.
+  virtual bool isStashedJavaError(const facebook::jsi::JSError& error) {
+    (void)error;
+    return false;
+  }
+
+  // Whether the most recent HermesCore_* call produced its error string from a JSError for
+  // which isStashedJavaError() returned true. Reset on entry to every such call.
+  bool lastErrorIsStashedJavaException = false;
+
   std::unique_ptr<facebook::hermes::HermesRuntime> runtime;
   std::string lastError;
 

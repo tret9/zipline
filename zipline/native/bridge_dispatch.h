@@ -92,10 +92,15 @@ static inline const char *jsiKindName(int tag) {
  * NoClassDefFoundError pending.
  */
 static inline void jsiThrowApiMismatch(JNIEnv *env, const char *message) {
+  // A decode that ran inside a host callback can leave a Java exception pending. Class lookup and
+  // exception construction are JNI calls, undefined while one is pending, so the pending throwable
+  // is what the caller must see rather than a second, invented one on top of it.
+  if (env->ExceptionCheck()) return;
   jclass cls = env->FindClass("app/cash/zipline/ZiplineApiMismatchException");
   if (cls == nullptr) {
     env->ExceptionClear();
     cls = env->FindClass("java/lang/IllegalStateException");
+    if (cls == nullptr) return;
   }
   env->ThrowNew(cls, message);
   env->DeleteLocalRef(cls);

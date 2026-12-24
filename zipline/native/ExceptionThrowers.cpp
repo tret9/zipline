@@ -22,23 +22,40 @@
 #include "ContextJni.h"
 
 void throwJavaException(JNIEnv* env, const char* exceptionClass, const char* fmt, ...) {
+  // Raising a second exception while one is already pending is not a way to report the failure: the
+  // pending one is what the caller of this frame sees, and on Android the JNI calls below abort the
+  // process outright while it is pending.
+  if (env->ExceptionCheck()) return;
   char msg[512];
   va_list args;
   va_start(args, fmt);
   vsnprintf(msg, sizeof(msg), fmt, args);
   va_end(args);
-  env->ThrowNew(env->FindClass(exceptionClass), msg);
+  jclass cls = env->FindClass(exceptionClass);
+  if (cls == nullptr) {
+    // FindClass left its own throwable (NoClassDefFoundError) pending; that is what surfaces.
+    return;
+  }
+  env->ThrowNew(cls, msg);
+  env->DeleteLocalRef(cls);
 }
 
 void throwJsExceptionFmt(JNIEnv* env, const ContextJni* context, const char* fmt, ...) {
+  // As above: the exception already pending is the one the caller has to see.
+  if (env->ExceptionCheck()) return;
   char msg[512];
   va_list args;
   va_start(args, fmt);
   vsnprintf(msg, sizeof(msg), fmt, args);
   va_end(args);
+  jstring jMessage = zipline::utf8ToJniString(env, msg);
+  if (env->ExceptionCheck()) return;
   jobject exception = env->NewObject(context->jsExceptionClass,
                                      context->jsExceptionConstructor,
-                                     zipline::utf8ToJniString(env, msg),
+                                     jMessage,
                                      nullptr);
+  env->DeleteLocalRef(jMessage);
+  if (exception == nullptr) return;
   env->Throw(static_cast<jthrowable>(exception));
+  env->DeleteLocalRef(exception);
 }

@@ -15,6 +15,20 @@
 
 namespace jsi = facebook::jsi;
 
+namespace {
+
+// Records a HermesCore_* failure in the shared last-error slot and the caller's errorOut.
+// [stashedJava] is true when the JSError was the platform's stashed throwable (JNI Java throwable)
+// still unwinding, as opposed to a different error the guest threw after catching it.
+int recordCoreError(ContextBase* ctx, const std::exception& e, char** errorOut, bool stashedJava) {
+  ctx->lastErrorIsStashedJavaException = stashedJava;
+  ctx->lastError = e.what();
+  if (errorOut) *errorOut = strdup(e.what());
+  return 0;
+}
+
+}  // namespace
+
 hermes::vm::GCConfig HermesCore_makeGCConfig() {
   return hermes::vm::GCConfig()
       .rebuild()
@@ -241,6 +255,7 @@ int HermesCore_getGlobalProperty(void* context, const char* name, char** valueOu
     if (errorOut) *errorOut = strdup("Invalid context");
     return 0;
   }
+  ctx->lastErrorIsStashedJavaException = false;
 
   try {
     jsi::Runtime& rt = *ctx->runtime;
@@ -251,10 +266,10 @@ int HermesCore_getGlobalProperty(void* context, const char* name, char** valueOu
       return 1;
     }
     return 0;
+  } catch (const jsi::JSError& e) {
+    return recordCoreError(ctx, e, errorOut, ctx->isStashedJavaError(e));
   } catch (const std::exception& e) {
-    ctx->lastError = e.what();
-    if (errorOut) *errorOut = strdup(e.what());
-    return 0;
+    return recordCoreError(ctx, e, errorOut, false);
   }
 }
 
@@ -264,16 +279,17 @@ int HermesCore_setGlobalProperty(void* context, const char* name, const char* va
     if (errorOut) *errorOut = strdup("Invalid context");
     return 0;
   }
+  ctx->lastErrorIsStashedJavaException = false;
 
   try {
     jsi::Runtime& rt = *ctx->runtime;
     rt.global().setProperty(rt, name ? name : "",
       jsi::String::createFromUtf8(rt, value ? value : ""));
     return 1;
+  } catch (const jsi::JSError& e) {
+    return recordCoreError(ctx, e, errorOut, ctx->isStashedJavaError(e));
   } catch (const std::exception& e) {
-    ctx->lastError = e.what();
-    if (errorOut) *errorOut = strdup(e.what());
-    return 0;
+    return recordCoreError(ctx, e, errorOut, false);
   }
 }
 
@@ -283,15 +299,16 @@ int HermesCore_deleteGlobalProperty(void* context, const char* name, char** erro
     if (errorOut) *errorOut = strdup("Invalid context");
     return 0;
   }
+  ctx->lastErrorIsStashedJavaException = false;
 
   try {
     jsi::Runtime& rt = *ctx->runtime;
     rt.global().setProperty(rt, name ? name : "", jsi::Value::undefined());
     return 1;
+  } catch (const jsi::JSError& e) {
+    return recordCoreError(ctx, e, errorOut, ctx->isStashedJavaError(e));
   } catch (const std::exception& e) {
-    ctx->lastError = e.what();
-    if (errorOut) *errorOut = strdup(e.what());
-    return 0;
+    return recordCoreError(ctx, e, errorOut, false);
   }
 }
 
@@ -301,6 +318,7 @@ int HermesCore_callGlobalMethod(void* context, const char* objectName, const cha
     if (errorOut) *errorOut = strdup("Invalid context");
     return 0;
   }
+  ctx->lastErrorIsStashedJavaException = false;
 
   try {
     jsi::Runtime& rt = *ctx->runtime;
@@ -333,10 +351,10 @@ int HermesCore_callGlobalMethod(void* context, const char* objectName, const cha
 
     method.asObject(rt).asFunction(rt).call(rt, nullptr, 0);
     return 1;
+  } catch (const jsi::JSError& e) {
+    return recordCoreError(ctx, e, errorOut, ctx->isStashedJavaError(e));
   } catch (const std::exception& e) {
-    ctx->lastError = e.what();
-    if (errorOut) *errorOut = strdup(e.what());
-    return 0;
+    return recordCoreError(ctx, e, errorOut, false);
   }
 }
 
@@ -346,6 +364,7 @@ int HermesCore_callGlobalFunctionWithStringArg(void* context, const char* functi
     if (errorOut) *errorOut = strdup("Invalid context");
     return 0;
   }
+  ctx->lastErrorIsStashedJavaException = false;
 
   try {
     jsi::Runtime& rt = *ctx->runtime;
@@ -367,10 +386,10 @@ int HermesCore_callGlobalFunctionWithStringArg(void* context, const char* functi
       *resultOut = strdup(str.c_str());
     }
     return 1;
+  } catch (const jsi::JSError& e) {
+    return recordCoreError(ctx, e, errorOut, ctx->isStashedJavaError(e));
   } catch (const std::exception& e) {
-    ctx->lastError = e.what();
-    if (errorOut) *errorOut = strdup(e.what());
-    return 0;
+    return recordCoreError(ctx, e, errorOut, false);
   }
 }
 
@@ -380,6 +399,7 @@ int HermesCore_callRequireMethod(void* context, const char* moduleId, const char
     if (errorOut) *errorOut = strdup("Invalid context");
     return 0;
   }
+  ctx->lastErrorIsStashedJavaException = false;
 
   try {
     jsi::Runtime& rt = *ctx->runtime;
@@ -435,10 +455,10 @@ int HermesCore_callRequireMethod(void* context, const char* moduleId, const char
     ctx->lastError = "method not called";
     if (errorOut) *errorOut = strdup(ctx->lastError.c_str());
     return 0;
+  } catch (const jsi::JSError& e) {
+    return recordCoreError(ctx, e, errorOut, ctx->isStashedJavaError(e));
   } catch (const std::exception& e) {
-    ctx->lastError = e.what();
-    if (errorOut) *errorOut = strdup(e.what());
-    return 0;
+    return recordCoreError(ctx, e, errorOut, false);
   }
 }
 
@@ -543,6 +563,7 @@ int HermesCore_warmUpModule(void* context, const char* moduleId, const char* fun
     if (errorOut) *errorOut = strdup("Invalid context");
     return 0;
   }
+  ctx->lastErrorIsStashedJavaException = false;
 
   try {
     jsi::Runtime& rt = *ctx->runtime;
@@ -587,10 +608,10 @@ int HermesCore_warmUpModule(void* context, const char* moduleId, const char* fun
     recordWarmUpOutcome(rt, moduleId, "called", true);
     hook.asObject(rt).asFunction(rt).call(rt, nullptr, 0);
     return 1;
+  } catch (const jsi::JSError& e) {
+    return recordCoreError(ctx, e, errorOut, ctx->isStashedJavaError(e));
   } catch (const std::exception& e) {
-    ctx->lastError = e.what();
-    if (errorOut) *errorOut = strdup(e.what());
-    return 0;
+    return recordCoreError(ctx, e, errorOut, false);
   }
 }
 
