@@ -142,6 +142,42 @@ static inline void jsiThrowClassInitFailed(JNIEnv *env, const char *className) {
   jsiThrowApiMismatch(env, msg);
 }
 
+/**
+ * Throw ZiplineApiMismatchException when FindClass succeeded at load and a required member lookup
+ * (constructor, singleton field, enum accessor) returned NULL: the runtime host class lacks a
+ * member the compiled bridge was built against. [member] names it with its JNI signature,
+ * single-quoted in the formatted message so a trailing `;` in a JNI descriptor never collides
+ * with the `; the compiled bridge...` clause separator.
+ */
+static inline void jsiThrowMemberMissing(JNIEnv *env, const char *className,
+                                         const char *member) {
+  char msg[1024];
+  snprintf(msg, sizeof(msg),
+           "host bridge: the JVM class %s has no member '%s'; the compiled bridge and "
+           "the host class are out of sync",
+           className, member);
+  jsiThrowApiMismatch(env, msg);
+}
+
+/**
+ * Records a failed load-time member lookup in the log; the report happens at use time.
+ * [ref] is intentionally `const void *`: callers pass opaque `jmethodID` / `jfieldID`
+ * handles and only compare against NULL.
+ */
+static inline void jsiWarnMemberLookup(const void *ref, const char *className,
+                                       const char *member) {
+#ifdef __ANDROID__
+  if (ref == NULL) {
+    __android_log_print(ANDROID_LOG_WARN, "BRIDGE",
+                        "_init: %s has no member '%s'; use will report it", className, member);
+  }
+#else
+  (void)ref;
+  (void)className;
+  (void)member;
+#endif
+}
+
 /** Throw ZiplineApiMismatchException wrapping a C++ exception that escaped a bridge decode. */
 static inline void jsiThrowBridgeEscape(JNIEnv *env, const char *className, const char *what) {
   char msg[512];
@@ -155,7 +191,9 @@ static inline void jsiThrowBridgeEscape(JNIEnv *env, const char *className, cons
 // pending JNI exception would propagate into the JVM as NoSuchFieldError/NoClassDefFoundError
 // before any bridged class is used. Each lookup below clears the exception it raises and returns
 // NULL, so a missing reference is *recorded* rather than *reported*; the report happens at use
-// time (jsiThrowClassInitFailed / jsiThrowHostFieldMissing / jsiThrowFieldMismatch).
+// time (jsiThrowClassInitFailed / jsiThrowMemberMissing / jsiThrowHostFieldMissing /
+// jsiThrowFieldMismatch), and a failed member lookup on a class that was found is additionally
+// recorded in the log by jsiWarnMemberLookup.
 
 /** FindClass that records absence as NULL instead of leaving NoClassDefFoundError pending. */
 static inline jclass jsiFindClassQuiet(JNIEnv *env, const char *name) {
