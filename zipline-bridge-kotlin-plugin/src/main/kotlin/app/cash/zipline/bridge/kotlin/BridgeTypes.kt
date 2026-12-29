@@ -235,6 +235,18 @@ val kotlinToJniFieldType = mapOf(
   "kotlin.Array" to "[Ljava/lang/Object;",
 )
 
+/** JNI types that are scalar values, not local-reference handles. */
+val JNI_SCALAR_C_TYPES = setOf(
+  "jboolean",
+  "jbyte",
+  "jchar",
+  "jshort",
+  "jint",
+  "jlong",
+  "jfloat",
+  "jdouble",
+)
+
 val kotlinToCType = mapOf(
   "kotlin.Boolean" to "jboolean", "kotlin.Byte" to "jbyte",
   "kotlin.Char" to "jchar", "kotlin.Short" to "jshort",
