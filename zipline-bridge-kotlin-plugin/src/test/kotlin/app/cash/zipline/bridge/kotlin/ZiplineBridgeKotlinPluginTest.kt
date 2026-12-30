@@ -168,6 +168,21 @@ class ZiplineBridgeKotlinPluginTest {
       assertTrue(content.contains("SetObjectField(result, _fld_name, java_name)"))
       assertTrue(content.contains("SetIntField(result, _fld_age, java_age)"))
 
+      // Local-reference discipline: the instance owns its object fields after construction, so
+      // the frame's handle on each must be dropped (ART aborts the VM at 512 live locals). A
+      // primitive field's local is a jint, not a handle, and must not be deleted.
+      assertTrue(
+        content.contains("if (java_name) env->DeleteLocalRef(java_name);"),
+        "object-typed field locals must be released before returning",
+      )
+      // The cleanup guard leans on the declaration being NULL-initialised: an indeterminate
+      // local would turn the guard into DeleteLocalRef(garbage).
+      assertTrue(
+        content.contains("jstring java_name = NULL;"),
+        "handle-typed field locals must be initialised at declaration",
+      )
+      assertFalse(content.contains("DeleteLocalRef(java_age)"), "primitive locals must not be deleted")
+
       // Host-missing body field: a NULL cached field ID (GetFieldID failed at load) throws the
       // mismatch before any JS read, so structural skew surfaces as a catchable exception rather
       // than a silent default or a Hermes abort. The guard precedes the JS property read.

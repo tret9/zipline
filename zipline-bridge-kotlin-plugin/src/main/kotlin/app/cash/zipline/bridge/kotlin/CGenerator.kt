@@ -385,12 +385,15 @@ internal fun generateBridgeFile(
         appendLine("    if (env->ExceptionCheck()) return NULL;")
         appendLine("    // Out-of-range index here would abort the VM inside GetObjectArrayElement.")
         appendLine("    if (ordinal >= env->GetArrayLength(values)) {")
+        appendLine("        env->DeleteLocalRef(values);")
         appendLine("        std::string _msg = \"host bridge: ordinal \" + std::to_string(ordinal) +")
         appendLine("            \" is out of range for $msgClassName\";")
         appendLine("        jsiThrowApiMismatch(env, _msg.c_str());")
         appendLine("        return NULL;")
         appendLine("    }")
         appendLine("    jobject result = env->GetObjectArrayElement(values, ordinal);")
+        appendLine("    // The enum constant survives in result; the values() array does not outlive this call.")
+        appendLine("    env->DeleteLocalRef(values);")
         appendLine("    if (env->ExceptionCheck()) return NULL;")
         appendLine("    return result;")
         appendLine("}")
@@ -400,6 +403,8 @@ internal fun generateBridgeFile(
         }
 
         // Extract each field from the JS object
+        val refLocals = mutableListOf<String>()
+
         // Use time is loud. A scalar read that the guest's value cannot supply throws
         // ZiplineApiMismatchException naming the class, field, expected type and the JS kind seen,
         // instead of coercing to 0 / "" / false or aborting inside Hermes.
@@ -440,6 +445,11 @@ internal fun generateBridgeFile(
             kotlinToCType[field.effectiveKtType] ?: "jobject"
           }
           val javaVar = "java_${field.name}"
+          // A JNI handle (jobject, jstring, any array) outlives the constructor call: the new
+          // instance holds its own reference, so the frame's handle must be dropped or a long
+          // native call that decodes many objects fills ART's 512-entry local reference table
+          // and aborts the VM. Scalar jints and friends are not handles.
+          if (cType !in JNI_SCALAR_C_TYPES) refLocals += javaVar
 
           // Host-missing field, checked first: a NULL cached field ID means GetFieldID failed at
           // load, so the runtime host class does not declare this body field even though the
@@ -490,6 +500,10 @@ internal fun generateBridgeFile(
             } else {
               appendLine("    if (!js_${field.name}.isUndefined()) {")
             }
+          } else if (cType !in JNI_SCALAR_C_TYPES) {
+            // Handles are zero-initialised so the DeleteLocalRef cleanup after construction is
+            // correct by construction, whatever extraction branch a future field type adds.
+            appendLine("    $cType $javaVar = NULL;")
           } else {
             appendLine("    $cType $javaVar;")
           }
@@ -694,6 +708,16 @@ internal fun generateBridgeFile(
           appendLine()
         }
 
+        if (refLocals.isNotEmpty()) {
+          // Drop the frame's handles on values the instance now references itself. Only the
+          // success path is bounded: on an exception the decode unwinds and the frame's whole
+          // table dies with it.
+          appendLine("    // Release the local handles of the decoded fields.")
+          for (local in refLocals) {
+            appendLine("    if ($local) env->DeleteLocalRef($local);")
+          }
+          appendLine()
+        }
         appendLine("    return result;")
         appendLine("}")
       } // end else (non-enum)
@@ -720,7 +744,11 @@ internal fun generateBridgeFile(
         appendLine("        jsiThrowClassInitFailed(env, \"$msgClassName\");")
         appendLine("        return NULL;")
         appendLine("    }")
-        appendLine("    $underlyingCType java_v;")
+        if (underlyingCType !in JNI_SCALAR_C_TYPES) {
+          appendLine("    $underlyingCType java_v = NULL;")
+        } else {
+          appendLine("    $underlyingCType java_v;")
+        }
         appendLine("    {")
         appendLine("        int tag_v = jsi_value_tag(rt, jsVal);")
         appendLine("        if (tag_v == JS_TAG_FLOAT64) {")
@@ -742,6 +770,9 @@ internal fun generateBridgeFile(
         appendLine("    }")
         appendLine("    jobject result = env->NewObject(_cls, _ctor, java_v);")
         appendLine("    if (env->ExceptionCheck()) return NULL;")
+        if (underlyingCType !in JNI_SCALAR_C_TYPES) {
+          appendLine("    if (java_v) env->DeleteLocalRef(java_v);")
+        }
         appendLine("    return result;")
         appendLine("}")
       }
@@ -791,9 +822,13 @@ private fun emitCBoxedConverter(
   helpers.appendLine(
     """
     static jobject $name(JNIEnv *env, jsi::Runtime &rt, const jsi::Value &jsVal) {
+      // FindClass hands out a fresh local handle per call; the boxed instance owns no part of
+      // it, so it must not stay in the frame's table (caches are process-wide and global).
       jclass c = env->FindClass("$boxedClass");
       jmethodID m = env->GetMethodID(c, "<init>", "$ctorSig");
-      return env->NewObject(c, m, $valueExpr);
+      jobject r = env->NewObject(c, m, $valueExpr);
+      env->DeleteLocalRef(c);
+      return r;
     }
     """.trimIndent(),
   )

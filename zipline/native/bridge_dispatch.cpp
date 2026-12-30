@@ -74,7 +74,8 @@ ZIPLINE_BRIDGE_API intptr_t jsi_get_bridge_dispatch(jsi::Runtime &rt, const jsi:
   if (lowVal.isUndefined() || highVal.isUndefined()) return 0;
   int32_t low  = (int32_t)lowVal.asNumber();
   int32_t high = (int32_t)highVal.asNumber();
-  return ((intptr_t)high << 32) | ((intptr_t)(uint32_t)low);
+  // Take care to avoid undefined behaviour on 32-bit machines
+  return (intptr_t)(((uint64_t)high << 32) | (uint64_t)low);
 }
 
 ZIPLINE_BRIDGE_API jobject jsiValueToBoxedLoud(

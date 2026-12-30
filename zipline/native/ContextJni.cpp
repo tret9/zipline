@@ -1242,8 +1242,9 @@ void ContextJni::dispatchChangeToSink(JNIEnv* env, const DirectChange& ch) {
       if (!lowVal.isUndefined() && !highVal.isUndefined()) {
         int32_t low = static_cast<int32_t>(lowVal.asNumber());
         int32_t high = static_cast<int32_t>(highVal.asNumber());
-        intptr_t ptr = (static_cast<intptr_t>(high) << 32) |
-                       static_cast<intptr_t>(static_cast<uint32_t>(low));
+        // Take care to avoid undefined behaviour on 32 bit machines.
+        intptr_t ptr = static_cast<intptr_t>((static_cast<uint64_t>(high) << 32) |
+                                             static_cast<uint64_t>(low));
         JniBridgeDispatch* disp = reinterpret_cast<JniBridgeDispatch*>(ptr);
         jobject uiChange = disp->toJavaObject(env, rt, *ch.jsValue);
         if (!uiChange) {
