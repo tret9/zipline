@@ -3335,4 +3335,323 @@ class ZiplineBridgeNativePluginTest {
       outputDir.toFile().deleteRecursively()
     }
   }
+
+  @Test
+  fun `use-time guards report a missing class before a missing member`() {
+    val outputDir = createTempDirectory("zipline-bridge-test")
+    try {
+      val result = compileWithCOutputDir(
+        sourceFile = SourceFile.kotlin(
+          "Shapes.kt",
+          """
+          package com.example
+
+          import app.cash.zipline.bridge.support.WithHost2JSBridge
+          import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+          @WithJS2HostBridge
+          @WithHost2JSBridge
+          data class Plain(val id: Int, val name: String)
+
+          @WithJS2HostBridge
+          @WithHost2JSBridge
+          data class Masked(val id: Int, val label: String = "default")
+
+          @WithJS2HostBridge
+          @WithHost2JSBridge
+          enum class Enum { FIRST }
+
+          @WithJS2HostBridge
+          @WithHost2JSBridge
+          object Counter
+
+          class Outer {
+            @WithJS2HostBridge
+            @WithHost2JSBridge
+            companion object
+          }
+
+          @WithJS2HostBridge
+          @WithHost2JSBridge
+          @JvmInline
+          value class Inline(val raw: Int)
+
+          @WithHost2JSBridge
+          data class InlineHolder(val inlineValue: Inline? = null)
+          """,
+        ),
+        cOutputDir = outputDir.toString(),
+      )
+      assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode, result.messages)
+
+      fun read(name: String): String {
+        val file = outputDir.resolve(name).toFile()
+        assertTrue(file.exists(), "Expected C file at ${file.absolutePath}")
+        return file.readText()
+      }
+
+      // The byte-identical missing-class literal the runtime tests pin too: the helper is the one
+      // place that spells the message, and the generated guards only name the class.
+      val plain = read("com_example_Plain.cpp")
+      assertTrue(plain.contains("jsiThrowClassInitFailed(env, \"com.example.Plain\");"), plain)
+      assertFalse(plain.contains("failed to initialize"), plain)
+
+      // Plain class: the class guard comes first, then the constructor guard naming the member.
+      assertOrdered(
+        plain,
+        "if (_cls == NULL) {",
+        "jsiThrowClassInitFailed(env, \"com.example.Plain\");",
+        "if (_ctor == NULL) {",
+        "jsiThrowMemberMissing(env, \"com.example.Plain\", \"<init>(ILjava/lang/String;)V\");",
+      )
+      assertFalse(plain.contains("_cls == NULL || _ctor == NULL"), plain)
+
+      // Masked constructor: the check stays at the masked branch and names the synthetic ctor.
+      val masked = read("com_example_Masked.cpp")
+      assertTrue(
+        masked.contains(
+          "if ((_default_mask0) != 0 && _ctor_default == NULL) {\n" +
+            "        jsiThrowMemberMissing(env, \"com.example.Masked\", " +
+            "\"<init>(ILjava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V\");",
+        ),
+        masked,
+      )
+      assertTrue(
+        masked.contains(
+          "jsiWarnMemberLookup(_ctor_default, \"com/example/Masked\", \"<init>(ILjava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V\");",
+        ),
+        masked,
+      )
+
+      // Enum: class guard, then the values() member guard.
+      val enum = read("com_example_Enum.cpp")
+      assertOrdered(
+        enum,
+        "if (_cls == NULL) {",
+        "jsiThrowClassInitFailed(env, \"com.example.Enum\");",
+        "if (_valuesMethod == NULL) {",
+        "jsiThrowMemberMissing(env, \"com.example.Enum\", \"values()[Lcom/example/Enum;\");",
+      )
+      assertTrue(
+        enum.contains("jsiWarnMemberLookup(_valuesMethod, \"com/example/Enum\", \"values()[Lcom/example/Enum;\");"),
+        enum,
+      )
+      assertTrue(enum.contains("jsiWarnMemberLookup(_ordinalMethod, \"com/example/Enum\", \"ordinal()I\");"), enum)
+      // The ordinal host2js message is unchanged.
+      assertTrue(enum.contains("host2js: no cached ordinal method for com.example.Enum"), enum)
+
+      // Object: class guard, then the INSTANCE field guard.
+      val objectFile = read("com_example_Counter.cpp")
+      assertOrdered(
+        objectFile,
+        "if (_cls == NULL) {",
+        "jsiThrowClassInitFailed(env, \"com.example.Counter\");",
+        "if (_instField == NULL) {",
+        "jsiThrowMemberMissing(env, \"com.example.Counter\", \"INSTANCE:Lcom/example/Counter;\");",
+      )
+      assertTrue(
+        objectFile.contains("jsiWarnMemberLookup(_instField, \"com/example/Counter\", \"INSTANCE:Lcom/example/Counter;\");"),
+        objectFile,
+      )
+
+      // Companion: the outer class is resolved in _init before the companion class, and the
+      // companion's absences are reported against the outer class.
+      val companion = read("com_example_Outer_Companion.cpp")
+      assertTrue(
+        companion.contains("jsiFindClassQuiet(env, \"com/example/Outer\")"),
+        companion,
+      )
+      assertOrdered(
+        companion,
+        "jclass outerLocal = jsiFindClassQuiet(env, \"com/example/Outer\");",
+        "__android_log_print(ANDROID_LOG_WARN, \"BRIDGE\", \"_init: com/example/Outer not found; use will report it\");",
+        "_outerCls = NULL;",
+        "jclass local = jsiFindClassQuiet(env, \"com/example/Outer\$Companion\");",
+        "__android_log_print(ANDROID_LOG_WARN, \"BRIDGE\", \"_init: com/example/Outer\$Companion not found; use will report it\");",
+        "_cls = NULL;",
+        "_companionField = NULL;",
+        "_cls = (jclass)env->NewGlobalRef(local);",
+        "_companionField = jsiGetStaticFieldIdQuiet(env, _outerCls, \"Companion\", \"Lcom/example/Outer\$Companion;\");",
+        "jsiWarnMemberLookup(_companionField, \"com/example/Outer\", \"Companion:Lcom/example/Outer\$Companion;\");",
+      )
+      // An absent companion class returns before the Companion member warning runs.
+      assertOrdered(
+        companion,
+        "jclass local = jsiFindClassQuiet(env, \"com/example/Outer\$Companion\");",
+        "return;",
+        "jsiWarnMemberLookup(_companionField, \"com/example/Outer\", \"Companion:Lcom/example/Outer\$Companion;\");",
+      )
+      // Use time: the outer class guard precedes the companion class guard, then the field guard.
+      val companionInner = companion.substring(companion.indexOf("_toJavaObjectInner(JNIEnv"))
+      assertOrdered(
+        companionInner,
+        "if (_outerCls == NULL) {",
+        "jsiThrowClassInitFailed(env, \"com.example.Outer\");",
+        "if (_cls == NULL) {",
+        "jsiThrowClassInitFailed(env, \"com.example.Outer.Companion\");",
+        "if (_companionField == NULL) {",
+        "jsiThrowMemberMissing(env, \"com.example.Outer\", \"Companion:Lcom/example/Outer\$Companion;\");",
+      )
+
+      // _fromValue splits the class guard from the constructor guard the same way.
+      val inline = read("com_example_Inline.cpp")
+      val fromValue = inline.substring(inline.indexOf("_fromValue(JNIEnv"))
+      assertOrdered(
+        fromValue,
+        "if (_cls == NULL) {",
+        "jsiThrowClassInitFailed(env, \"com.example.Inline\");",
+        "if (_ctor == NULL) {",
+        "jsiThrowMemberMissing(env, \"com.example.Inline\", \"<init>(I)V\");",
+      )
+
+      // _init warns about every member lookup on a class that was found.
+      assertOrdered(
+        inline,
+        "_cls = (jclass)env->NewGlobalRef(local);",
+        "jsiWarnMemberLookup(_ctor, \"com/example/Inline\", \"<init>(I)V\");",
+      )
+
+      // Host-to-JS conversion: class vs. field vs. unbox-impl diagnostics.
+      val holder = read("com_example_InlineHolder.cpp")
+      assertTrue(
+        holder.contains("host2js: the JVM class com.example.InlineHolder is missing"),
+        holder,
+      )
+      assertTrue(
+        holder.contains(
+          "host2js: the host class com.example.InlineHolder has no field " +
+            "'inlineValue:Lcom/example/Inline;'; the compiled bridge and the host class are out of sync",
+        ),
+        holder,
+      )
+      assertTrue(
+        holder.contains(
+          "host2js: the host class com.example.Inline has no member 'unbox-impl()I'; " +
+            "the compiled bridge and the host class are out of sync",
+        ),
+        holder,
+      )
+      // The unbox check runs before the field is read, and regardless of its value.
+      assertOrdered(
+        holder,
+        "if (_h2j_unbox_inlineValue == NULL) {",
+        "env->GetObjectField(self, _h2j_fld_inlineValue);",
+      )
+      assertFalse(holder.contains("host2js: _init failed for"), holder)
+      assertFalse(holder.contains("host2js: no cached field id"), holder)
+    } finally {
+      outputDir.toFile().deleteRecursively()
+    }
+  }
+
+  @Test
+  fun `host2js conversion names the missing class and the missing member`() {
+    val outputDir = createTempDirectory("zipline-bridge-test")
+    try {
+      val result = compileWithCOutputDir(
+        sourceFile = SourceFile.kotlin(
+          "Host2Js.kt",
+          """
+          package com.example
+
+          import app.cash.zipline.bridge.support.WithHost2JSBridge
+
+          @WithHost2JSBridge
+          data class Payload(val payload: String)
+
+          @WithHost2JSBridge
+          @JvmInline
+          value class Inline(val raw: Int)
+
+          @WithHost2JSBridge
+          data class InlineHolder(val inlineValue: Inline? = null)
+          """,
+        ),
+        cOutputDir = outputDir.toString(),
+      )
+      assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode, result.messages)
+
+      val payload = outputDir.resolve("com_example_Payload.cpp").toFile().readText()
+      assertTrue(payload.contains("host2js: the JVM class com.example.Payload is missing"), payload)
+      assertTrue(
+        payload.contains(
+          "host2js: the host class com.example.Payload has no field 'payload:Ljava/lang/String;'; " +
+            "the compiled bridge and the host class are out of sync",
+        ),
+        payload,
+      )
+
+      val holder = outputDir.resolve("com_example_InlineHolder.cpp").toFile().readText()
+      assertTrue(
+        holder.contains(
+          "host2js: the host class com.example.Inline has no member 'unbox-impl()I'; " +
+            "the compiled bridge and the host class are out of sync",
+        ),
+        holder,
+      )
+      // The unbox check runs before the field is read, and regardless of its value.
+      assertOrdered(
+        holder,
+        "if (_h2j_unbox_inlineValue == NULL) {",
+        "env->GetObjectField(self, _h2j_fld_inlineValue);",
+      )
+      // _init warns about the class it could not find without warning about its members.
+      assertOrdered(
+        holder,
+        "jsiFindClassQuiet(env, \"com/example/Inline\")",
+        "_h2j_unbox_inlineValue = jsiGetMethodIdQuiet(env, _inlineCls, \"unbox-impl\", \"()I\");",
+        "jsiWarnMemberLookup(_h2j_unbox_inlineValue, \"com/example/Inline\", \"unbox-impl()I\");",
+      )
+      assertTrue(
+        holder.contains(
+          "__android_log_print(ANDROID_LOG_WARN, \"BRIDGE\", \"_init: com/example/Inline not found; use will report it\");",
+        ),
+        holder,
+      )
+    } finally {
+      outputDir.toFile().deleteRecursively()
+    }
+  }
+
+  @Test
+  fun `fromValue splits the class and constructor guards`() {
+    val outputDir = createTempDirectory("zipline-bridge-test")
+    try {
+      val result = compileWithCOutputDir(
+        sourceFile = SourceFile.kotlin(
+          "InlineOnly.kt",
+          """
+          package com.example
+
+          import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+          @WithJS2HostBridge
+          @JvmInline
+          value class InlineOnly(val raw: Int)
+          """,
+        ),
+        cOutputDir = outputDir.toString(),
+      )
+      assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode, result.messages)
+
+      val content = outputDir.resolve("com_example_InlineOnly.cpp").toFile().readText()
+      assertFalse(content.contains("|| _ctor == NULL"), content)
+      assertTrue(
+        content.contains("jsiThrowMemberMissing(env, \"com.example.InlineOnly\", \"<init>(I)V\");"),
+        content,
+      )
+    } finally {
+      outputDir.toFile().deleteRecursively()
+    }
+  }
+}
+
+/** Asserts that each literal occurs in [content], and that they occur in the given order. */
+private fun assertOrdered(content: String, vararg expected: String) {
+  var from = 0
+  for (literal in expected) {
+    val index = content.indexOf(literal, from)
+    assertTrue(index >= 0, "Expected '$literal' at or after $from, content was:\n$content")
+    from = index + literal.length
+  }
 }

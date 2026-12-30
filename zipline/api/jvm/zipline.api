@@ -58,6 +58,7 @@ public abstract class app/cash/zipline/EventListener {
 	public fun moduleLoadStart (Lapp/cash/zipline/Zipline;Ljava/lang/String;)Ljava/lang/Object;
 	public fun serviceLeaked (Lapp/cash/zipline/Zipline;Ljava/lang/String;)V
 	public fun takeService (Lapp/cash/zipline/Zipline;Ljava/lang/String;Lapp/cash/zipline/ZiplineService;)V
+	public fun uncaughtException (Lapp/cash/zipline/Zipline;Ljava/lang/Throwable;)V
 	public fun ziplineClosed (Lapp/cash/zipline/Zipline;)V
 	public fun ziplineCreated (Lapp/cash/zipline/Zipline;)V
 }

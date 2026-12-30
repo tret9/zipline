@@ -60,6 +60,17 @@ char* copyToMalloc(const std::string& str) {
     return copy;
 }
 
+// Moves and clears the context's host error (recorded by a Kotlin callback through
+// HermesContext_setHostError) and throws it as a JS error. Clearing the buffer here keeps the
+// message from surviving into a later turn if guest code catches the error.
+void throwHostErrorIfAny(void* context, jsi::Runtime& runtime) {
+    ContextNative* ctx = asNativeContext(context);
+    if (ctx->lastError.empty()) return;
+    std::string message = std::move(ctx->lastError);
+    ctx->lastError.clear();
+    throw jsi::JSError(runtime, message);
+}
+
 } // namespace
 
 void HermesContext_setOutboundChannelCallbacks(void* context,
@@ -69,11 +80,6 @@ void HermesContext_setOutboundChannelCallbacks(void* context,
     ContextNative* ctx = asNativeContext(context);
     ctx->outboundCallFn = callFn;
     ctx->outboundDisconnectFn = disconnectFn;
-}
-
-void HermesContext_setDirectChangeSink(void* context, DirectChangeSinkFn sinkFn) {
-    if (!context) return;
-    asNativeContext(context)->directSinkFn = sinkFn;
 }
 
 void HermesContext_setDirectCreateCallback(void* context, void* fn) {
@@ -209,6 +215,7 @@ HermesTaggedValue HermesContext_evaluate(void* context, const char* code, const 
     // Run any pending CDP runtime tasks (e.g. breakpoint installation)
     // before evaluating more JavaScript. We are on the JS thread here.
     zipline_cdp::drainTasks(ctx);
+    ctx->lastError.clear();
 
     try {
         std::string source(code, strlen(code));
@@ -293,6 +300,7 @@ HermesTaggedValue HermesContext_execute(void* context, const uint8_t* bytecode, 
     // Run any pending CDP runtime tasks (e.g. breakpoint installation)
     // before executing more bytecode. We are on the JS thread here.
     zipline_cdp::drainTasks(ctx);
+    ctx->lastError.clear();
 
     try {
         jsi::Value result = HermesCore_evaluateBytecode(
@@ -320,6 +328,7 @@ int HermesContext_executeToHandle(void* context, const uint8_t* bytecode, int by
         return -1;
     }
 
+    ctx->lastError.clear();
     try {
         jsi::Value result = HermesCore_evaluateBytecode(
             ctx, bytecode, bytecodeSize, sourceURL ? sourceURL : "zipline-module.js");
@@ -386,6 +395,7 @@ int HermesContext_callGlobalMethod(void* context, const char* objectName, const 
         return 0;
     }
 
+    asNativeContext(context)->lastError.clear();
     char* errorOut = NULL;
     int success = HermesCore_callGlobalMethod(asNativeContext(context), objectName, methodName, &errorOut);
     if (!success) {
@@ -402,6 +412,7 @@ int HermesContext_callGlobalFunctionWithStringArg(void* context, const char* fun
         return 0;
     }
 
+    asNativeContext(context)->lastError.clear();
     char* errorOut = NULL;
     int success = HermesCore_callGlobalFunctionWithStringArg(asNativeContext(context), functionName, arg, resultOut, &errorOut);
     if (!success) {
@@ -432,6 +443,7 @@ int HermesContext_callRequireMethod(void* context, const char* moduleId, const c
         return 0;
     }
 
+    asNativeContext(context)->lastError.clear();
     char* errorOut = NULL;
     int success = HermesCore_callRequireMethod(asNativeContext(context), moduleId, methodName, &errorOut);
     if (!success) {
@@ -463,10 +475,12 @@ int HermesContext_initDirectChangesChannel(void* context) {
                 throw jsi::JSError(runtime, "appendCreate expects (id, tag)");
             }
             ContextNative* ctx = asNativeContext(context);
+            ctx->lastError.clear();
             if (ctx->createCb) {
                 ctx->createCb(context, static_cast<int>(args[0].asNumber()),
                               static_cast<int>(args[1].asNumber()));
             }
+            throwHostErrorIfAny(context, runtime);
             return jsi::Value::undefined();
         });
     directBridgeObj.setProperty(rt, "appendCreate", appendCreateFn);
@@ -481,12 +495,14 @@ int HermesContext_initDirectChangesChannel(void* context) {
             ContextNative* ctx = asNativeContext(context);
             if (!ctx->propertyChangeCb) return jsi::Value::undefined();
             int handle = allocBridgeHandle(ctx, std::make_shared<jsi::Value>(runtime, args[3]));
+            ctx->lastError.clear();
             ctx->propertyChangeCb(context,
                 static_cast<int>(args[0].asNumber()),
                 static_cast<int>(args[1].asNumber()),
                 static_cast<int>(args[2].asNumber()),
                  handle);
             HermesBridge_freeHandle(context, handle);
+            throwHostErrorIfAny(context, runtime);
             return jsi::Value::undefined();
         });
     directBridgeObj.setProperty(rt, "appendPropertyChange", appendPropertyChangeFn);
@@ -501,8 +517,10 @@ int HermesContext_initDirectChangesChannel(void* context) {
             ContextNative* ctx = asNativeContext(context);
             if (!ctx->modifierChangeCb) return jsi::Value::undefined();
             int handle = allocBridgeHandle(ctx, std::make_shared<jsi::Value>(runtime, args[1]));
+            ctx->lastError.clear();
             ctx->modifierChangeCb(context, static_cast<int>(args[0].asNumber()), handle);
             HermesBridge_freeHandle(context, handle);
+            throwHostErrorIfAny(context, runtime);
             return jsi::Value::undefined();
         });
     directBridgeObj.setProperty(rt, "appendModifierChange", appendModifierChangeFn);
@@ -515,6 +533,7 @@ int HermesContext_initDirectChangesChannel(void* context) {
                 throw jsi::JSError(runtime, "appendAdd expects (id, childrenTag, childId, index)");
             }
             ContextNative* ctx = asNativeContext(context);
+            ctx->lastError.clear();
             if (ctx->addCb) {
                 ctx->addCb(context,
                     static_cast<int>(args[0].asNumber()),
@@ -522,6 +541,7 @@ int HermesContext_initDirectChangesChannel(void* context) {
                     static_cast<int>(args[2].asNumber()),
                      static_cast<int>(args[3].asNumber()));
             }
+            throwHostErrorIfAny(context, runtime);
             return jsi::Value::undefined();
         });
     directBridgeObj.setProperty(rt, "appendAdd", appendAddFn);
@@ -537,9 +557,11 @@ int HermesContext_initDirectChangesChannel(void* context) {
             int id = static_cast<int>(args[0].asNumber());
             int ct = static_cast<int>(args[1].asNumber());
             int idx = static_cast<int>(args[2].asNumber());
+            ctx->lastError.clear();
             if (ctx->removeCb) {
                 ctx->removeCb(context, id, ct, idx, 0);
             }
+            throwHostErrorIfAny(context, runtime);
             return jsi::Value(ctx->removeCounter++);
         });
     directBridgeObj.setProperty(rt, "appendRemove", appendRemoveFn);
@@ -552,9 +574,11 @@ int HermesContext_initDirectChangesChannel(void* context) {
                 throw jsi::JSError(runtime, "setRemoveDetach expects (idx)");
             }
             ContextNative* ctx = asNativeContext(context);
+            ctx->lastError.clear();
             if (ctx->setRemoveDetachCb) {
                 ctx->setRemoveDetachCb(context, static_cast<int>(args[0].asNumber()));
             }
+            throwHostErrorIfAny(context, runtime);
             return jsi::Value::undefined();
         });
     directBridgeObj.setProperty(rt, "setRemoveDetach", setRemoveDetachFn);
@@ -567,6 +591,7 @@ int HermesContext_initDirectChangesChannel(void* context) {
                 throw jsi::JSError(runtime, "appendMove expects (id, childrenTag, fromIndex, toIndex, count)");
             }
             ContextNative* ctx = asNativeContext(context);
+            ctx->lastError.clear();
             if (ctx->moveCb) {
                 ctx->moveCb(context,
                     static_cast<int>(args[0].asNumber()),
@@ -575,6 +600,7 @@ int HermesContext_initDirectChangesChannel(void* context) {
                     static_cast<int>(args[3].asNumber()),
                      static_cast<int>(args[4].asNumber()));
             }
+            throwHostErrorIfAny(context, runtime);
             return jsi::Value::undefined();
         });
     directBridgeObj.setProperty(rt, "appendMove", appendMoveFn);
@@ -583,27 +609,31 @@ int HermesContext_initDirectChangesChannel(void* context) {
         rt, jsi::PropNameID::forUtf8(rt, "appendBridgeChange"), 2,
         [context](jsi::Runtime& runtime, const jsi::Value&,
            const jsi::Value* args, size_t count) -> jsi::Value {
-            if (count < 2 || !args[0].isNumber() || !args[1].isObject()) {
-                return jsi::Value::undefined();
+            if (count < 2 || !args[0].isNumber()) {
+                throw jsi::JSError(runtime, "appendBridgeChange expects (id, payload)");
             }
             ContextNative* ctx = asNativeContext(context);
             if (!ctx->bridgeChangeCb) return jsi::Value::undefined();
             int handle = allocBridgeHandle(ctx, std::make_shared<jsi::Value>(runtime, args[1]));
+            ctx->lastError.clear();
             ctx->bridgeChangeCb(context, static_cast<int>(args[0].asNumber()), handle);
             HermesBridge_freeHandle(context, handle);
+            throwHostErrorIfAny(context, runtime);
             return jsi::Value::undefined();
         });
     directBridgeObj.setProperty(rt, "appendBridgeChange", appendBridgeChangeFn);
 
     auto finishChangesFn = jsi::Function::createFromHostFunction(
         rt, jsi::PropNameID::forUtf8(rt, "finishChanges"), 0,
-        [context](jsi::Runtime&, const jsi::Value&,
+        [context](jsi::Runtime& runtime, const jsi::Value&,
            const jsi::Value*, size_t) -> jsi::Value {
             ContextNative* ctx = asNativeContext(context);
             ctx->removeCounter = 0;
+            ctx->lastError.clear();
             if (ctx->sendChangesCb) {
                 ctx->sendChangesCb(context);
             }
+            throwHostErrorIfAny(context, runtime);
             return jsi::Value::undefined();
         });
     directBridgeObj.setProperty(rt, "finishChanges", finishChangesFn);
@@ -706,14 +736,12 @@ int HermesContext_setupOutboundCallChannel(void* context) {
                     free(result);
                     return jsResult;
                 }
-                if (!ctx->lastError.empty()) {
-                    // The Kotlin callback caught an exception (e.g. a missing
-                    // serializer) and recorded its message. Re-raise it as a
-                    // JS error so it propagates through JS and surfaces on
-                    // the outer evaluate boundary with its message intact,
-                    // mirroring the JNI path's throwJavaExceptionFromJs.
-                    throw jsi::JSError(runtime, ctx->lastError);
-                }
+                // The Kotlin callback caught an exception (e.g. a missing
+                // serializer) and recorded its message. Re-raise it as a
+                // JS error so it propagates through JS and surfaces on
+                // the outer evaluate boundary with its message intact,
+                // mirroring the JNI path's throwJavaExceptionFromJs.
+                throwHostErrorIfAny(context, runtime);
             }
             return jsi::Value::undefined();
         });
@@ -734,9 +762,7 @@ int HermesContext_setupOutboundCallChannel(void* context) {
                 // on the context and re-raised here as a JS error.
                 ctx->lastError.clear();
                 int result = ctx->outboundDisconnectFn(context, instanceName.c_str());
-                if (!ctx->lastError.empty()) {
-                    throw jsi::JSError(runtime, ctx->lastError);
-                }
+                throwHostErrorIfAny(context, runtime);
                 return jsi::Value(result != 0);
             }
             return jsi::Value(false);
@@ -763,6 +789,8 @@ char* HermesContext_callInbound(void* context, const char* channelName, const ch
     // before calling into JavaScript. We are on the JS thread here.
     zipline_cdp::drainTasks(ctx);
 
+    // A new top-level turn starts here: drop any error text left by an earlier turn.
+    ctx->lastError.clear();
     // InboundCallChannel reports errors via throwJsException, captured in
     // the context's lastError and mapped to the C API error channel.
     InboundCallChannel channel(channelName);
@@ -786,6 +814,7 @@ char* HermesContext_callInboundDisconnect(void* context, const char* channelName
         return NULL;
     }
 
+    ctx->lastError.clear();
     InboundCallChannel channel(channelName);
     bool result = channel.disconnect(ctx, instanceName);
     if (!ctx->lastError.empty()) {
@@ -1485,6 +1514,7 @@ namespace {
 // holds a callable, the result handle otherwise.
 int bridgeCallFunction(ContextNative* ctx, int fnHandle, const jsi::Value* args, size_t argc) {
     if (!ctx || !ctx->runtime) return bridgeFailure(ctx, "bridge: invalid context");
+    ctx->lastError.clear();
     jsi::Runtime& rt = *ctx->runtime;
     jsi::Value* fnVal = bridgeHandleValue(ctx, fnHandle);
     if (!fnVal || !fnVal->isObject() || !fnVal->asObject(rt).isFunction(rt)) {

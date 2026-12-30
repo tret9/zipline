@@ -217,6 +217,7 @@ tasks {
 
   // Compile the generated C bridge sources into a host .dylib/.so that links against the
   // already-loaded libquickjs (undefined symbols resolve at dlopen time).
+  val bridgeFixtureC = files("src/jvmTest/cpp/stale_bridge_fixture.cpp")
   val compileBridgeC = register<Exec>("compileBridgeC") {
     dependsOn("compileKotlinJvm")
     inputs.dir(bridgeCOutputDir)
@@ -224,6 +225,9 @@ tasks {
     // time. Without it as an input Gradle sees the generated sources unchanged and skips this
     // task, leaving objects compiled against an older header.
     inputs.file(rootProject.projectDir.resolve("zipline/native/bridge_dispatch.h"))
+    inputs.files(bridgeFixtureC)
+      .withPropertyName("bridgeFixtureC")
+      .withNormalizer(ClasspathNormalizer::class)
     outputs.dir(bridgeObjDir)
     doFirst {
       // The Gradle daemon may run on a JRE without JNI headers (e.g. Android Studio's JBR),
@@ -234,6 +238,9 @@ tasks {
       val cFiles = bridgeCOutputDir.get().asFile.listFiles { f -> f.extension == "cpp" }!!
         .sortedBy { it.name }
         .map { it.absolutePath }
+      // The hand-written fixtures live outside the generated directory, so they are appended to
+      // the compiler input explicitly; `inputs.files` alone only tracks them for up-to-date checks.
+      val fixtureCFiles = bridgeFixtureC.files.map { it.absolutePath }
       val objDir = bridgeObjDir.get().asFile
       objDir.mkdirs()
       workingDir(objDir)
@@ -246,7 +253,7 @@ tasks {
           "-I$repoNative/hermes/public",
           "-I$javaHome/include",
           "-I$jniInclude",
-        ) + cFiles,
+        ) + cFiles + fixtureCFiles,
       )
     }
   }

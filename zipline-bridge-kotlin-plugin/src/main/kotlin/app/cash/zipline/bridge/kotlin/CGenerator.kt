@@ -143,6 +143,22 @@ internal fun generateBridgeFile(
     proguardRules.addSignature(field.jniFieldType)
   }
 
+  // The companion object's own JNI internal name and the outer class's dotted FQN; the field
+  // lives on the outer class, which is the class an absent outer `jclass` or a missing `Companion`
+  // field is reported against.
+  val outerClass = if (isCompanion) annotatedClass.parent as IrClass else null
+  val outerJni = outerClass?.let { buildJniClassName(it) }
+  val outerMsgClassName = outerClass?.fqNameWhenAvailable?.asString()
+
+  // Member tokens name the exact member a load-time lookup failed to find; the same token feeds
+  // the load-time warning and the use-time throw, so the two can never disagree.
+  val ctorMember = "<init>$constructorSig"
+  val defaultCtorMember = defaultCtorSig?.let { "<init>$it" }
+  val valuesMember = "values()[L$jniClassName;"
+  val instFieldMember = "INSTANCE:L$jniClassName;"
+  val companionFieldMember = "Companion:L$jniClassName;"
+  val ordinalMember = "ordinal()I"
+
   val cSource = buildString {
     appendLine("#include <jni.h>")
     appendLine("#include <jsi/jsi.h>")
@@ -222,37 +238,55 @@ internal fun generateBridgeFile(
     appendLine("    static bool _init_attempted = false;")
     appendLine("    if (_init_attempted) return;")
     appendLine("    _init_attempted = 1;")
+    if (isCompanion) {
+      // The outer class is resolved before the companion class: an absent outer class is reported
+      // against the outer class, so resolving it last would let the companion's own name shadow it.
+      appendLine("    {")
+      appendLine("        jclass outerLocal = jsiFindClassQuiet(env, \"$outerJni\");")
+      appendLine("        if (outerLocal == NULL) {")
+      appendLine("#ifdef __ANDROID__")
+      appendLine("            __android_log_print(ANDROID_LOG_WARN, \"BRIDGE\", \"_init: $outerJni not found; use will report it\");")
+      appendLine("#endif")
+      appendLine("            _outerCls = NULL;")
+      appendLine("            _cls = NULL;")
+      appendLine("            _companionField = NULL;")
+      appendLine("            return;")
+      appendLine("        }")
+      appendLine("        _outerCls = (jclass)env->NewGlobalRef(outerLocal);")
+      appendLine("        env->DeleteLocalRef(outerLocal);")
+      appendLine("    }")
+    }
     appendLine("    jclass local = jsiFindClassQuiet(env, \"$jniClassName\");")
     appendLine("    if (local == NULL) {")
     appendLine("#ifdef __ANDROID__")
     appendLine("        __android_log_print(ANDROID_LOG_WARN, \"BRIDGE\", \"_init: $jniClassName not found; use will report it\");")
     appendLine("#endif")
     appendLine("        _cls = NULL;")
+    if (isCompanion) appendLine("        _companionField = NULL;")
     appendLine("        return;")
     appendLine("    }")
     appendLine("    _cls = (jclass)env->NewGlobalRef(local);")
     appendLine("    env->DeleteLocalRef(local);")
     if (!isObject && !isEnum) {
       appendLine("    _ctor = jsiGetMethodIdQuiet(env, _cls, \"<init>\", \"$constructorSig\");")
-      if (defaultCtorSig != null) {
+      appendLine("    jsiWarnMemberLookup(_ctor, \"$jniClassName\", \"$ctorMember\");")
+      if (defaultCtorMember != null) {
         appendLine("    _ctor_default = jsiGetMethodIdQuiet(env, _cls, \"<init>\", \"$defaultCtorSig\");")
+        appendLine("    jsiWarnMemberLookup(_ctor_default, \"$jniClassName\", \"$defaultCtorMember\");")
       }
     }
     if (isEnum) {
       appendLine("    _valuesMethod = jsiGetStaticMethodIdQuiet(env, _cls, \"values\", \"()[L$jniClassName;\");")
+      appendLine("    jsiWarnMemberLookup(_valuesMethod, \"$jniClassName\", \"$valuesMember\");")
     }
     if (isCompanion) {
-      val outerJni = buildJniClassName(annotatedClass.parent as IrClass)
-      proguardRules.addLookupClass(outerJni)
-      appendLine("    {")
-      appendLine("        jclass outerLocal = jsiFindClassQuiet(env, \"$outerJni\");")
-      appendLine("        if (outerLocal == NULL) { _outerCls = NULL; _companionField = NULL; return; }")
-      appendLine("        _outerCls = (jclass)env->NewGlobalRef(outerLocal);")
-      appendLine("        env->DeleteLocalRef(outerLocal);")
-      appendLine("        _companionField = jsiGetStaticFieldIdQuiet(env, _outerCls, \"Companion\", \"$instanceSig\");")
-      appendLine("    }")
+       val outerJni = buildJniClassName(annotatedClass.parent as IrClass)
+       proguardRules.addLookupClass(outerJni)
+      appendLine("    _companionField = jsiGetStaticFieldIdQuiet(env, _outerCls, \"Companion\", \"$instanceSig\");")
+      appendLine("    jsiWarnMemberLookup(_companionField, \"$outerJni\", \"$companionFieldMember\");")
     } else if (isObject) {
       appendLine("    _instField = jsiGetStaticFieldIdQuiet(env, _cls, \"INSTANCE\", \"$instanceSig\");")
+      appendLine("    jsiWarnMemberLookup(_instField, \"$jniClassName\", \"$instFieldMember\");")
     }
     for (f in nullablePrimitiveFields) {
       val info = boxedPrimitiveInfo[f.ktType]!!
@@ -282,25 +316,20 @@ internal fun generateBridgeFile(
     if (!isEnum) {
       for (f in bodyFields) {
         appendLine("    _fld_${f.name} = jsiGetFieldIdQuiet(env, _cls, \"${f.name}\", \"${f.jniFieldType}\");")
+        appendLine("    jsiWarnMemberLookup(_fld_${f.name}, \"$jniClassName\", \"${f.name}:${f.jniFieldType}\");")
       }
     }
     if (host2JsImpl) {
       if (isEnum) {
         appendLine("    _ordinalMethod = jsiGetMethodIdQuiet(env, _cls, \"ordinal\", \"()I\");")
+        appendLine("    jsiWarnMemberLookup(_ordinalMethod, \"$jniClassName\", \"$ordinalMember\");")
       }
       for (f in host2JsFields) {
         appendLine("    _h2j_fld_${f.name} = jsiGetFieldIdQuiet(env, _cls, \"${f.name}\", \"${f.jniFieldType}\");")
+        appendLine("    jsiWarnMemberLookup(_h2j_fld_${f.name}, \"$jniClassName\", \"${f.name}:${f.jniFieldType}\");")
       }
       for (f in host2JsUnboxFields) {
-        val underlying = f.underlyingKtType
-        val unboxSig = when {
-          underlying != null && isKnownType(underlying) && isJniPrimitive(underlying) ->
-            "()" + kotlinToJniFieldType[underlying]
-
-          underlying == "kotlin.String" -> "()Ljava/lang/String;"
-
-          else -> "()Ljava/lang/Object;"
-        }
+        val unboxSig = unboxImplSignature(f)
         // unbox-impl lives on the INLINE class, not the holder (the field's JVM type is the boxed
         // inline class), and FindClass takes an internal name, never a JNI descriptor.
         val inlineJni = f.irClass?.let { buildJniClassName(it) } ?: f.ktType.replace('.', '/')
@@ -310,7 +339,12 @@ internal fun generateBridgeFile(
         appendLine("        jclass _inlineCls = jsiFindClassQuiet(env, \"$inlineJni\");")
         appendLine("        if (_inlineCls != NULL) {")
         appendLine("            _h2j_unbox_${f.name} = jsiGetMethodIdQuiet(env, _inlineCls, \"unbox-impl\", \"$unboxSig\");")
+        appendLine("            jsiWarnMemberLookup(_h2j_unbox_${f.name}, \"$inlineJni\", \"unbox-impl$unboxSig\");")
         appendLine("            env->DeleteLocalRef(_inlineCls);")
+        appendLine("        } else {")
+        appendLine("#ifdef __ANDROID__")
+        appendLine("            __android_log_print(ANDROID_LOG_WARN, \"BRIDGE\", \"_init: $inlineJni not found; use will report it\");")
+        appendLine("#endif")
         appendLine("        }")
         appendLine("    }")
       }
@@ -344,27 +378,39 @@ internal fun generateBridgeFile(
       // JSINativeException, a sibling of jsi::JSError, so catching JSError alone leaves those
       // aborting.
       appendLine("static jobject ${functionPrefix}_toJavaObjectInner(JNIEnv *env, jsi::Runtime &rt, const jsi::Value &jsObj) {")
-      // Use time is loud: a NULL cached reference means the load-time init failed (the JVM class
-      // or one of its members is missing), so the first use reports the mismatch instead of
-      // returning a silent NULL.
+      if (isCompanion) {
+        // The outer class is checked before the companion class: its absence is reported against
+        // the outer class, so checking the companion's own jclass first would shadow it.
+        appendLine("    if (_outerCls == NULL) {")
+        appendLine("        jsiThrowClassInitFailed(env, \"$outerMsgClassName\");")
+        appendLine("        return NULL;")
+        appendLine("    }")
+      }
+      // Use time is loud: a NULL cached reference means the load-time init failed. The guards run
+      // class first and member second, so a NULL jclass is never reported as a missing member and
+      // an absent class is named once, by its own class message.
+      appendLine("    if (_cls == NULL) {")
+      appendLine("        jsiThrowClassInitFailed(env, \"$msgClassName\");")
+      appendLine("        return NULL;")
+      appendLine("    }")
       if (isEnum) {
-        appendLine("    if (_cls == NULL || _valuesMethod == NULL) {")
-        appendLine("        jsiThrowClassInitFailed(env, \"$msgClassName\");")
+        appendLine("    if (_valuesMethod == NULL) {")
+        appendLine("        jsiThrowMemberMissing(env, \"$msgClassName\", \"$valuesMember\");")
         appendLine("        return NULL;")
         appendLine("    }")
       } else if (!isObject) {
-        appendLine("    if (_cls == NULL || _ctor == NULL) {")
-        appendLine("        jsiThrowClassInitFailed(env, \"$msgClassName\");")
+        appendLine("    if (_ctor == NULL) {")
+        appendLine("        jsiThrowMemberMissing(env, \"$msgClassName\", \"$ctorMember\");")
         appendLine("        return NULL;")
         appendLine("    }")
       } else if (isCompanion) {
-        appendLine("    if (_cls == NULL || _outerCls == NULL || _companionField == NULL) {")
-        appendLine("        jsiThrowClassInitFailed(env, \"$msgClassName\");")
+        appendLine("    if (_companionField == NULL) {")
+        appendLine("        jsiThrowMemberMissing(env, \"$outerMsgClassName\", \"$companionFieldMember\");")
         appendLine("        return NULL;")
         appendLine("    }")
       } else {
-        appendLine("    if (_cls == NULL || _instField == NULL) {")
-        appendLine("        jsiThrowClassInitFailed(env, \"$msgClassName\");")
+        appendLine("    if (_instField == NULL) {")
+        appendLine("        jsiThrowMemberMissing(env, \"$msgClassName\", \"$instFieldMember\");")
         appendLine("        return NULL;")
         appendLine("    }")
       }
@@ -656,7 +702,7 @@ internal fun generateBridgeFile(
             val anyDefault = "(" + maskNames.joinToString(" | ") + ")"
             val maskedArgs = maskNames.joinToString("") { ", $it" }
             appendLine("    if ($anyDefault != 0 && _ctor_default == NULL) {")
-            appendLine("        jsiThrowClassInitFailed(env, \"$msgClassName\");")
+            appendLine("        jsiThrowMemberMissing(env, \"$msgClassName\", \"$defaultCtorMember\");")
             appendLine("        return NULL;")
             appendLine("    }")
             appendLine("    jobject result = $anyDefault == 0")
@@ -716,8 +762,12 @@ internal fun generateBridgeFile(
         appendLine()
         appendLine("jobject ${functionPrefix}_fromValue(JNIEnv *env, jsi::Runtime &rt, const jsi::Value &jsVal) {")
         appendLine("    ${functionPrefix}_init(env);")
-        appendLine("    if (_cls == NULL || _ctor == NULL) {")
+        appendLine("    if (_cls == NULL) {")
         appendLine("        jsiThrowClassInitFailed(env, \"$msgClassName\");")
+        appendLine("        return NULL;")
+        appendLine("    }")
+        appendLine("    if (_ctor == NULL) {")
+        appendLine("        jsiThrowMemberMissing(env, \"$msgClassName\", \"$ctorMember\");")
         appendLine("        return NULL;")
         appendLine("    }")
         appendLine("    $underlyingCType java_v;")
@@ -756,7 +806,6 @@ internal fun generateBridgeFile(
         host2JsFields,
         host2JsUnboxFields,
         protoFqn,
-        jniClassName,
       )
     }
 
@@ -1105,7 +1154,6 @@ private fun emitHost2JsConvertToJs(
   fields: List<FieldInfo>,
   unboxFields: List<FieldInfo>,
   protoFqn: String,
-  jniClassName: String,
 ) {
   val isEnum = annotatedClass.kind == ClassKind.ENUM_CLASS
   val factoryName = createFactoryJsName(protoFqn)
@@ -1115,7 +1163,7 @@ private fun emitHost2JsConvertToJs(
   sb.appendLine("extern \"C\" JNIEXPORT jlong JNICALL $jniFunctionName(JNIEnv *env, jobject self, jlong rtPtr) {")
   sb.appendLine("    ${functionPrefix}_init(env);")
   sb.appendLine("    if (_cls == NULL) {")
-  sb.appendLine("        env->ThrowNew(env->FindClass(\"java/lang/IllegalStateException\"), \"host2js: _init failed for $jniClassName\");")
+  sb.appendLine("        env->ThrowNew(env->FindClass(\"java/lang/IllegalStateException\"), \"host2js: the JVM class $protoFqn is missing\");")
   sb.appendLine("        return 0;")
   sb.appendLine("    }")
   sb.appendLine("    jsi::Runtime &rt = *reinterpret_cast<jsi::Runtime *>(rtPtr);")
@@ -1141,7 +1189,7 @@ private fun emitHost2JsConvertToJs(
     sb.appendLine("    jsi::Value result = jsiHost2JsNewObject(env, rt, \"$protoFqn\");")
     sb.appendLine("    if (env->ExceptionCheck()) return 0;")
     for (field in fields) {
-      emitHost2JsField(sb, field)
+      emitHost2JsField(sb, field, protoFqn)
     }
     sb.appendLine("    // The guest runs its constructor on the fields; what comes back is a real instance.")
     sb.appendLine("    result = jsiHost2JsCallCreateFactory(env, rt, \"$protoFqn\", \"$factoryName\", result);")
@@ -1158,16 +1206,33 @@ private fun emitHost2JsConvertToJs(
   sb.appendLine("}")
 }
 
+/**
+ * The JNI signature of the `unbox-impl` method on the inline class behind [field]: the field's
+ * underlying type when it is a primitive or `String`, and `Object` otherwise. Shared by the `_init`
+ * cache and the `host2js:` throw, so the lookup and the report can never disagree.
+ */
+private fun unboxImplSignature(field: FieldInfo): String {
+  val underlying = field.underlyingKtType
+  return when {
+    underlying != null && isKnownType(underlying) && isJniPrimitive(underlying) ->
+      "()" + kotlinToJniFieldType[underlying]
+
+    underlying == "kotlin.String" -> "()Ljava/lang/String;"
+
+    else -> "()Ljava/lang/Object;"
+  }
+}
+
 /** Emit the field conversion for one field inside a generated convertToJs body. */
-private fun emitHost2JsField(sb: StringBuilder, field: FieldInfo) {
+private fun emitHost2JsField(sb: StringBuilder, field: FieldInfo, protoFqn: String) {
   val jsName = field.jsPropertyName
   val fieldName = field.name
   val effective = field.effectiveKtType
 
-  // A missing cached id means _init could not resolve the field (its pending exception was
-  // reported then); dereferencing NULL here would abort the VM.
+  // A missing cached id means the host class lacks the field the compiled bridge was built
+  // against; dereferencing NULL here would abort the VM.
   sb.appendLine("    if (_h2j_fld_$fieldName == NULL) {")
-  sb.appendLine("        env->ThrowNew(env->FindClass(\"java/lang/IllegalStateException\"), \"host2js: no cached field id for $fieldName\");")
+  sb.appendLine("        env->ThrowNew(env->FindClass(\"java/lang/IllegalStateException\"), \"host2js: the host class $protoFqn has no field '$fieldName:${field.jniFieldType}'; the compiled bridge and the host class are out of sync\");")
   sb.appendLine("        return 0;")
   sb.appendLine("    }")
 
@@ -1207,7 +1272,14 @@ private fun emitHost2JsField(sb: StringBuilder, field: FieldInfo) {
 
   if (field.isInline && field.isNullable) {
     // Nullable inline class: a boxed holder field; unbox through the cached unbox-impl.
+    val unboxSig = unboxImplSignature(field)
     sb.appendLine("    {")
+    // Structural skew, reported regardless of the value: a NULL method ID would abort the VM in
+    // Call*Method below.
+    sb.appendLine("        if (_h2j_unbox_$fieldName == NULL) {")
+    sb.appendLine("            env->ThrowNew(env->FindClass(\"java/lang/IllegalStateException\"), \"host2js: the host class ${field.ktType} has no member 'unbox-impl$unboxSig'; the compiled bridge and the host class are out of sync\");")
+    sb.appendLine("            return 0;")
+    sb.appendLine("        }")
     sb.appendLine("        jobject b = env->GetObjectField(self, _h2j_fld_$fieldName);")
     sb.appendLine("        if (b == NULL) {")
     sb.appendLine("            jsiHost2JsDefineProperty(rt, result, \"$jsName\", jsi::Value::null());")

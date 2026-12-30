@@ -112,9 +112,30 @@ extern "C" JNIEXPORT void JNICALL
 Java_app_cash_zipline_JsEngine_bridgeInitAllNative(JNIEnv* env, jclass, jlong jsContext) {
   ContextJni* ctx = toContext(jsContext);
   if (!ctx) return;
-  jsi::Runtime& rt = ctx->getRuntime();
+  // Registers bridge converters and the `__bridgeRegister` hook on globalThis. Both can run guest
+  // code (a setter on the global), and the Kotlin caller has no failure path of its own: log what
+  // went wrong, release whatever it stashed, and leave the thread clean.
+  ContextJni::ClearStashedJavaException clearStash{ctx, env};
+  if (env->ExceptionCheck()) {
+    JSI_LOG_ERROR("JsEngine", "bridgeInitAllNative: dropped a Java exception left pending by an "
+                              "earlier turn before registering bridge converters");
+    env->ExceptionClear();
+  }
   init_all(env);
-  register_all(rt);
+  try {
+    register_all(ctx->getRuntime());
+  } catch (const jsi::JSError& e) {
+    JSI_LOG_ERROR("JsEngine", "bridgeInitAllNative: %s", e.getMessage().c_str());
+  } catch (const jsi::JSIException& e) {
+    JSI_LOG_ERROR("JsEngine", "bridgeInitAllNative: %s", e.what());
+  } catch (const std::exception& e) {
+    JSI_LOG_ERROR("JsEngine", "bridgeInitAllNative: %s", e.what());
+  }
+  if (env->ExceptionCheck()) {
+    JSI_LOG_ERROR("JsEngine", "bridgeInitAllNative: dropped a Java exception raised in the "
+                              "bridge converters while registering");
+    env->ExceptionClear();
+  }
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -127,7 +148,7 @@ Java_app_cash_zipline_JsEngine_initDirectChangesChannel__JLapp_cash_zipline_Dire
                        "JsEngine instance was closed");
     return;
   }
-    ctx->initDirectChangesChannel(env, directChangeSink);
+  ctx->initDirectChangesChannel(env, directChangeSink);
 }
 
 extern "C" JNIEXPORT jobject JNICALL
@@ -292,6 +313,11 @@ Java_app_cash_zipline_JniCallChannel_call(JNIEnv* env, jobject /*thiz*/,
                        "Invalid JavaScript object");
     return nullptr;
   }
+  // A throwable guest code swallowed inside this turn is dropped when the call returns.
+  ContextJni::ClearStashedJavaException clearStash{ctx, env};
+  // An earlier turn that failed must not leave a Java exception pending: making a JNI call on top
+  // of one is the ART abort this path exists to prevent.
+  if (env->ExceptionCheck()) return nullptr;
   // Run any pending CDP runtime tasks before calling into JavaScript. We are
   // on the JS thread here.
   zipline_cdp::drainTasks(ctx);
@@ -319,7 +345,11 @@ Java_app_cash_zipline_JniCallChannel_disconnect(JNIEnv* env, jobject /*thiz*/,
                        "Invalid JavaScript object");
     return JNI_FALSE;
   }
-  return channel->disconnect(ctx, jstringToCppString(env, instanceName)) ? JNI_TRUE : JNI_FALSE;
+  ContextJni::ClearStashedJavaException clearStash{ctx, env};
+  if (env->ExceptionCheck()) return JNI_FALSE;
+  bool result = channel->disconnect(ctx, jstringToCppString(env, instanceName));
+  if (env->ExceptionCheck()) return JNI_FALSE;
+  return result ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -331,13 +361,25 @@ Java_app_cash_zipline_JsEngine_getGlobalProperty(JNIEnv* env, jobject /*thiz*/,
                        "JsEngine instance was closed");
     return nullptr;
   }
+  // A throwable guest code swallowed inside this turn is dropped when the call returns.
+  ContextJni::ClearStashedJavaException clearStash{ctx, env};
+  if (env->ExceptionCheck()) return nullptr;
   std::string propName = jstringToCppString(env, name);
+  if (env->ExceptionCheck()) return nullptr;
   char* value = nullptr;
   char* error = nullptr;
   if (!HermesCore_getGlobalProperty(ctx, propName.c_str(), &value, &error)) {
     // Not present or not a string (previous behavior), or an engine error.
     if (error) {
-      throwJavaException(env, "java/lang/IllegalStateException", "%s", error);
+      // A guest getter or Proxy trap can run a host callback that threw: that throwable is the real
+      // report, so re-throw it before falling back to the engine's own text.
+      if (ctx->lastErrorIsStashedJavaException && ctx->throwPendingJavaException(env)) {
+        free(error);
+        return nullptr;
+      }
+      if (!env->ExceptionCheck()) {
+        throwJavaException(env, "java/lang/IllegalStateException", "%s", error);
+      }
       free(error);
     }
     return nullptr;
@@ -357,12 +399,24 @@ Java_app_cash_zipline_JsEngine_setGlobalProperty(JNIEnv* env, jobject /*thiz*/,
                        "JsEngine instance was closed");
     return;
   }
+  // A throwable guest code swallowed inside this turn is dropped when the call returns.
+  ContextJni::ClearStashedJavaException clearStash{ctx, env};
+  if (env->ExceptionCheck()) return;
   std::string propName = jstringToCppString(env, name);
   std::string propValue = jstringToCppString(env, value);
+  if (env->ExceptionCheck()) return;
   char* error = nullptr;
   if (!HermesCore_setGlobalProperty(ctx, propName.c_str(), propValue.c_str(), &error)) {
-    throwJavaException(env, "java/lang/IllegalStateException", "%s",
-                       error ? error : "setGlobalProperty failed");
+    // The write runs a guest setter if one is installed, so the failure may be a host callback's
+    // throwable rather than the engine's own text.
+    if (ctx->lastErrorIsStashedJavaException && ctx->throwPendingJavaException(env)) {
+      free(error);
+      return;
+    }
+    if (!env->ExceptionCheck()) {
+      throwJavaException(env, "java/lang/IllegalStateException", "%s",
+                         error ? error : "setGlobalProperty failed");
+    }
     free(error);
   }
 }
@@ -376,11 +430,23 @@ Java_app_cash_zipline_JsEngine_deleteGlobalProperty(JNIEnv* env, jobject /*thiz*
                        "JsEngine instance was closed");
     return;
   }
+  // A throwable guest code swallowed inside this turn is dropped when the call returns.
+  ContextJni::ClearStashedJavaException clearStash{ctx, env};
+  if (env->ExceptionCheck()) return;
   std::string propName = jstringToCppString(env, name);
+  if (env->ExceptionCheck()) return;
   char* error = nullptr;
   if (!HermesCore_deleteGlobalProperty(ctx, propName.c_str(), &error)) {
-    throwJavaException(env, "java/lang/IllegalStateException", "%s",
-                       error ? error : "deleteGlobalProperty failed");
+    // Clearing the property runs a guest setter or Proxy `deleteProperty` trap, so the failure may
+    // be a host callback's throwable rather than the engine's own text.
+    if (ctx->lastErrorIsStashedJavaException && ctx->throwPendingJavaException(env)) {
+      free(error);
+      return;
+    }
+    if (!env->ExceptionCheck()) {
+      throwJavaException(env, "java/lang/IllegalStateException", "%s",
+                         error ? error : "deleteGlobalProperty failed");
+    }
     free(error);
   }
 }
@@ -395,13 +461,25 @@ Java_app_cash_zipline_JsEngine_callGlobalMethod(JNIEnv* env, jobject /*thiz*/,
                        "JsEngine instance was closed");
     return;
   }
+  ContextJni::ClearStashedJavaException clearStash{ctx, env};
   std::string objName = jstringToCppString(env, objectName);
   std::string mtdName = jstringToCppString(env, methodName);
   char* error = nullptr;
   if (!HermesCore_callGlobalMethod(ctx, objName.c_str(), mtdName.c_str(), &error)) {
+    if (ctx->lastErrorIsStashedJavaException && ctx->throwPendingJavaException(env)) {
+      free(error);
+      return;
+    }
+    // A failed turn must not leave a Java exception pending: `ThrowNew` below on top of one is the
+    // ART abort this path exists to prevent.
+    if (env->ExceptionCheck()) {
+      free(error);
+      return;
+    }
     throwJavaException(env, "java/lang/IllegalStateException", "%s",
                        error ? error : "callGlobalMethod failed");
     free(error);
+    return;
   }
 }
 
@@ -415,12 +493,21 @@ Java_app_cash_zipline_JsEngine_callGlobalFunctionWithStringArg(JNIEnv* env, jobj
                        "JsEngine instance was closed");
     return nullptr;
   }
+  ContextJni::ClearStashedJavaException clearStash{ctx, env};
   std::string fnName = jstringToCppString(env, functionName);
   std::string argStr = jstringToCppString(env, arg);
   char* resultOut = nullptr;
   char* error = nullptr;
   if (!HermesCore_callGlobalFunctionWithStringArg(
           ctx, fnName.c_str(), argStr.c_str(), &resultOut, &error)) {
+    if (ctx->lastErrorIsStashedJavaException && ctx->throwPendingJavaException(env)) {
+      free(error);
+      return nullptr;
+    }
+    if (env->ExceptionCheck()) {
+      free(error);
+      return nullptr;
+    }
     throwJavaException(env, "java/lang/IllegalStateException", "%s",
                        error ? error : "callGlobalFunctionWithStringArg failed");
     free(error);
@@ -441,13 +528,23 @@ Java_app_cash_zipline_JsEngine_callRequireMethod(JNIEnv* env, jobject /*thiz*/,
                        "JsEngine instance was closed");
     return;
   }
+  ContextJni::ClearStashedJavaException clearStash{ctx, env};
   std::string modId = jstringToCppString(env, moduleId);
   std::string mtdName = jstringToCppString(env, methodName);
   char* error = nullptr;
   if (!HermesCore_callRequireMethod(ctx, modId.c_str(), mtdName.c_str(), &error)) {
+    if (ctx->lastErrorIsStashedJavaException && ctx->throwPendingJavaException(env)) {
+      free(error);
+      return;
+    }
+    if (env->ExceptionCheck()) {
+      free(error);
+      return;
+    }
     throwJavaException(env, "java/lang/IllegalStateException", "%s",
                        error ? error : "callRequireMethod failed");
     free(error);
+    return;
   }
 }
 
@@ -460,11 +557,24 @@ Java_app_cash_zipline_JsEngine_installModuleLoader(JNIEnv* env, jobject /*thiz*/
                        "JsEngine instance was closed");
     return;
   }
+  // Publishing the loader sets globals the guest may have trapped. Like `bridgeInitAllNative` this
+  // entry returns void and its caller has no failure path: log, release, and leave the thread clean.
+  ContextJni::ClearStashedJavaException clearStash{ctx, env};
+  if (env->ExceptionCheck()) {
+    JSI_LOG_ERROR("JsEngine", "installModuleLoader: dropped a Java exception left pending by an "
+                              "earlier turn before installing the module loader");
+    env->ExceptionClear();
+  }
   char* error = nullptr;
   if (!HermesCore_installModuleLoader(ctx, &error)) {
-    throwJavaException(env, "java/lang/IllegalStateException", "%s",
-                       error ? error : "installModuleLoader failed");
-    free(error);
+    JSI_LOG_ERROR("JsEngine", "installModuleLoader failed: %s",
+                  error ? error : "unknown error");
+  }
+  free(error);
+  if (env->ExceptionCheck()) {
+    JSI_LOG_ERROR("JsEngine", "installModuleLoader: dropped a Java exception raised while "
+                              "installing the module loader");
+    env->ExceptionClear();
   }
 }
 
@@ -503,6 +613,7 @@ Java_app_cash_zipline_JsEngine_warmUpModule(JNIEnv* env, jobject /*thiz*/,
                        "JsEngine instance was closed");
     return;
   }
+  ContextJni::ClearStashedJavaException clearStash{ctx, env};
   std::string modId = jstringToCppString(env, moduleId);
   std::string fnName = jstringToCppString(env, functionName);
   char* error = nullptr;
@@ -510,7 +621,15 @@ Java_app_cash_zipline_JsEngine_warmUpModule(JNIEnv* env, jobject /*thiz*/,
   // reports through error.
   HermesCore_warmUpModule(ctx, modId.c_str(), fnName.c_str(), &error);
   if (error != nullptr) {
-    throwJavaException(env, "java/lang/IllegalStateException", "%s", error);
+    // The hook is guest code and it runs on a path the host takes for every module load: if it
+    // reached a host callback that threw, that throwable is the report the caller needs.
+    if (ctx->lastErrorIsStashedJavaException && ctx->throwPendingJavaException(env)) {
+      free(error);
+      return;
+    }
+    if (!env->ExceptionCheck()) {
+      throwJavaException(env, "java/lang/IllegalStateException", "%s", error);
+    }
     free(error);
   }
 }
@@ -538,13 +657,35 @@ Java_app_cash_zipline_JsEngine_cdpHandleCommand(JNIEnv* env, jobject /*thiz*/,
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_app_cash_zipline_JsEngine_cdpDrainTasks(JNIEnv* /*env*/, jobject /*thiz*/,
+Java_app_cash_zipline_JsEngine_cdpDrainTasks(JNIEnv* env, jobject /*thiz*/,
                                              jlong _context) {
   ContextJni* ctx = toContext(_context);
   if (!ctx) {
     return;
   }
-  zipline_cdp::drainTasks(ctx);
+  // Draining runs queued debugger evaluations on this thread, so it runs guest JavaScript and can
+  // reach host callbacks that throw. The Kotlin caller is a debugger notification with no failure
+  // path: log what failed, release what it stashed, and never return a pending exception.
+  ContextJni::ClearStashedJavaException clearStash{ctx, env};
+  if (env->ExceptionCheck()) {
+    JSI_LOG_ERROR("JsEngine", "cdpDrainTasks: dropped a Java exception left pending by an earlier "
+                              "turn before draining debugger tasks");
+    env->ExceptionClear();
+  }
+  try {
+    zipline_cdp::drainTasks(ctx);
+  } catch (const jsi::JSError& e) {
+    JSI_LOG_ERROR("JsEngine", "cdpDrainTasks: %s", e.getMessage().c_str());
+  } catch (const jsi::JSIException& e) {
+    JSI_LOG_ERROR("JsEngine", "cdpDrainTasks: %s", e.what());
+  } catch (const std::exception& e) {
+    JSI_LOG_ERROR("JsEngine", "cdpDrainTasks: %s", e.what());
+  }
+  if (env->ExceptionCheck()) {
+    JSI_LOG_ERROR("JsEngine", "cdpDrainTasks: dropped a Java exception raised while draining "
+                              "debugger tasks");
+    env->ExceptionClear();
+  }
 }
 
 extern "C" JNIEXPORT void JNICALL
